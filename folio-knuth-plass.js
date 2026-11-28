@@ -135,13 +135,42 @@
  const metricsCacheByDoc = new WeakMap();
  const inkMetricsCacheByDoc = new WeakMap();
  const measureContexts = new WeakMap();
+ // Keep Canvas metrics document-local and bounded by estimated retained key
+ // size as well as entry count. FIFO hits do not mutate Map order: the hot
+ // path remains a single lookup. Evict a batch for entry pressure, and only
+ // as many additional entries as necessary for byte pressure.
+ const METRIC_WIDTH_ENTRIES=20000,METRIC_INK_ENTRIES=4096;
+ const METRIC_WIDTH_BYTES=4*1024*1024,METRIC_INK_BYTES=1024*1024;
+ class MetricCache extends Map {
+  constructor(entries,bytes,overhead){super();this.maxEntries=entries;this.maxBytes=bytes;this.overhead=overhead;this.bytes=0;this.evictions=0;this.skipped=0;}
+  weight(key){return 2*key.length+this.overhead;}
+  delete(key){if(!super.delete(key))return false;this.bytes-=this.weight(key);return true;}
+  clear(){super.clear();this.bytes=0;}
+  set(key,value){
+   const weight=this.weight(key);
+   // Very large, rarely reused keys must not evict ordinary glyph metrics.
+   if(weight>this.maxBytes/16){this.skipped++;return this;}
+   if(super.has(key)){super.set(key,value);return this;}
+   if(this.size>=this.maxEntries){
+    const count=Math.ceil(this.maxEntries/5);let n=0;
+    for(const k of this.keys()){this.delete(k);this.evictions++;if(++n>=count)break;}
+   }
+   while(this.bytes+weight>this.maxBytes&&this.size){this.delete(this.keys().next().value);this.evictions++;}
+   super.set(key,value);this.bytes+=weight;return this;
+  }
+ }
+
  // Reuse font-ink measurement across validated resizes of one EPUB document.
  // A WeakMap prevents retaining closed chapters, and invalidate() drops the
  // entries when the font/publisher styling changes.
  const paintMeasureByDoc = new WeakMap();
- // Plans contain font-dependent token objects; never reuse across EPUB
- // documents which can resolve the same family to different embedded fonts.
+  // Ordinary plans remain document-local. An explicit exchange below
+  // requires independently measured, exactly matching solver inputs.
  const planCachesByDoc = new WeakMap();
+ // Explicit, session-local exchange of *numeric solver plans* only. Each
+ // receiver measures its own font-dependent tokens before a lookup. Never
+ // share DOM nodes, measurement contexts, prepared runs or optical repairs.
+ const planExchangesByDoc=new WeakMap();
  // Long technical chapters can contain hundreds of different multi-line
  // layouts. Limiting the cache by entry COUNT alone retained megabytes of
  // token arrays and full paragraph strings, even if almost never reused.
@@ -149,8 +178,18 @@
  // and the cache is an optimization only: eviction cannot change line breaks.
  const MAX_PLAN_CACHE_BYTES = 4 * 1024 * 1024;
  const MAX_PLAN_CACHE_ENTRIES = 128;
+ // Protect a small first-admission working set against sequential scan
+ // pollution. Only native chapter exchanges opt in; the remaining capacity
+ // is ordinary LRU. Protected records count against the original caps.
+ class ScanAnchors {
+  constructor(maxEntries,maxBytes){this.maxEntries=Math.floor(maxEntries/4);this.maxBytes=Math.floor(maxBytes/4);this.keys=new Map();this.bytes=0;}
+  admit(key,weight){if(!this.keys.has(key)&&this.keys.size<this.maxEntries&&this.bytes+weight<=this.maxBytes){this.keys.set(key,weight);this.bytes+=weight;}}
+  remove(key){const weight=this.keys.get(key);if(weight!==undefined){this.bytes-=weight;this.keys.delete(key);}}
+  clear(){this.keys.clear();this.bytes=0;}
+  victim(cache){for(const key of cache.keys())if(!this.keys.has(key))return key;return cache.keys().next().value;}
+ }
  class BoundedPlanCache extends Map {
-  constructor(){super();this.bytes=0;this.weights=new Map();this.evictions=0;}
+  constructor(scanResistant=false){super();this.bytes=0;this.weights=new Map();this.evictions=0;this.hits=0;this.misses=0;this.revision=0;this.anchors=scanResistant?new ScanAnchors(MAX_PLAN_CACHE_ENTRIES,MAX_PLAN_CACHE_BYTES):null;}
   static estimate(key,choice){
    const plan=choice?.best;
    return Math.max(128, 2 * key.length +
@@ -159,25 +198,135 @@
   }
   get(key){
    const value=super.get(key);
-   if(value!==undefined){super.delete(key);super.set(key,value);}
+   if(value!==undefined){this.hits++;super.delete(key);super.set(key,value);this.anchors?.admit(key,this.weights.get(key));}else this.misses++;
    return value;
   }
   delete(key){
    const bytes=this.weights.get(key);
    if(bytes!==undefined){this.bytes-=bytes;this.weights.delete(key);}
-   return super.delete(key);
+   this.anchors?.remove(key);const removed=super.delete(key);if(removed)this.revision++;return removed;
   }
-  clear(){super.clear();this.weights.clear();this.bytes=0;}
+  clear(){if(this.size)this.revision++;super.clear();this.weights.clear();this.bytes=0;this.anchors?.clear();}
   set(key,value){
    if(super.has(key))this.delete(key);
    const weight=BoundedPlanCache.estimate(key,value);
    if(weight>MAX_PLAN_CACHE_BYTES)return this;
-   super.set(key,value);this.weights.set(key,weight);this.bytes+=weight;
+   super.set(key,value);this.revision++;this.weights.set(key,weight);this.bytes+=weight;this.anchors?.admit(key,weight);
    while(this.size>MAX_PLAN_CACHE_ENTRIES || this.bytes>MAX_PLAN_CACHE_BYTES){
-    this.delete(super.keys().next().value);this.evictions++;
+    this.delete(this.anchors?this.anchors.victim(this):super.keys().next().value);this.evictions++;
    }
    return this;
   }
+ }
+ // Cross-document exchange is deliberately opt-in. Its lifetime belongs
+ // to a caller's single layout session, not to the app or a global cache.
+ // Cache records are numeric solver output, never live DOM. Disk imports
+ // are optional hints: validate their shape and enforce the same LRU caps.
+ const PLAN_LINE_NUMBERS=['from','to','start','end','ratio','width','goal','spaceCount','naturalSpace','badness','cost','wordSpacing','cjkSpacing','tracking','glyphCount','opticalEnd','paintShift','punctStart','punctRatio','punctCompression','bracketRatio','bracketCompression'];
+ function validStoredPlan(plan,tokenCount=null){
+  if(plan===null)return false;
+  if(!plan||!Array.isArray(plan.lines)||plan.lines.length<2||plan.lines.length>4096||
+     !Number.isSafeInteger(plan.breakpoints)||plan.breakpoints<2||!Number.isSafeInteger(plan.nodes)||plan.nodes<1||plan.tolerance!==3||!Number.isFinite(plan.cost))return false;
+  let from=0,end=0;
+  for(const l of plan.lines){
+   if(!l||!PLAN_LINE_NUMBERS.every(k=>Number.isFinite(l[k]))||!['from','to','start','end'].every(k=>Number.isSafeInteger(l[k]))||l.from!==from||l.to<=from||l.start<end||l.end<=l.start||l.goal<=0||l.width<0||typeof l.justify!=='boolean'||typeof l.hyphenate!=='boolean'||typeof l.justifyMode!=='string'||typeof l.opticalChar!=='string'||typeof l.punctStartChar!=='string')return false;
+   from=l.to;end=l.end;
+  }
+  return tokenCount===null||from===tokenCount;
+ }
+ function createPlanExchange({reusePreparedText=false,scanResistant=false}={}){
+  const cache=new BoundedPlanCache(scanResistant),scope={cache,closed:false,rejectedImports:0,
+   reusePreparedText:!!reusePreparedText,scanResistant:!!scanResistant,planContext:null,planContextChanges:0,textCache:null,textHits:0,textMisses:0,warmedTexts:0,hyphenator:null,hyphenPoints:null};
+  return Object.freeze({
+   attach(doc){if(scope.closed||!doc?.body)throw Error('invalid plan exchange document');
+    if(planExchangesByDoc.get(doc)!==scope)planExchangesByDoc.set(doc,scope);},
+   // A layout change should not permanently reserve space for the old
+   // geometry. Keep exact-witness records as ordinary LRU candidates and
+   // protect the first useful records of the new context (including hits).
+   // Raw tokens are independent of geometry and retain their anchors.
+   setPlanContext(context){
+    if(scope.closed||!cache.anchors||typeof context!=='string'||scope.planContext===context)return false;
+    if(scope.planContext!==null){cache.anchors.clear();scope.planContextChanges++;}
+    scope.planContext=context;return true;
+   },
+   // Warm only immutable lexical inputs, never measured tokens or geometry.
+   warmText(text,language=''){
+    if(scope.closed||!scope.reusePreparedText||typeof text!=='string'||text.length<50||text.length>1200)return false;
+    const hyphenator=paragraphHyphenator(language),hasHyphenator=!!hyphenator?.points;
+    const target=sharedPreparedTextCache(scope,hyphenator),key=(hasHyphenator?'hyphen|':'plain|')+text;
+    if(target.has(key)||target.size>=24||target.bytes>=256*1024)return false;
+    const base=tokenize(text),tokens=hasHyphenator?discretionaryTokens(base,hyphenator):base;
+    if(tokens.length<3||tokens.length>MAX_TOKENS||target.bytes+2*key.length+152*tokens.length+128>256*1024)return false;
+    target.set(key,tokens);scope.warmedTexts++;return true;
+   },
+   detach(doc){if(planExchangesByDoc.get(doc)===scope)planExchangesByDoc.delete(doc);},
+   close(){scope.closed=true;cache.clear();scope.textCache?.clear();scope.textCache=null;scope.hyphenator=null;scope.hyphenPoints=null;},
+   exportRecords(){if(scope.closed)return [];return [...cache].filter(([key,v])=>validStoredPlan(v.best)).map(([key,v])=>[key,JSON.parse(JSON.stringify(v.best))]);},
+   // LRU hits change ordering, not the persisted solver records.
+   contentRevision(){return scope.closed?null:cache.revision;},
+   serializeRecords(){return scope.closed?'[]':JSON.stringify([...cache].filter(([key,v])=>validStoredPlan(v.best)).map(([key,v])=>[key,v.best]));},
+   importRecords(records){
+    if(scope.closed||cache.size||!Array.isArray(records)||records.length>MAX_PLAN_CACHE_ENTRIES)return false;
+    const seen=new Set();let bytes=0;
+    for(const row of records){
+     if(!Array.isArray(row)||row.length!==2||typeof row[0]!=='string'||!row[0].length||seen.has(row[0])||!validStoredPlan(row[1]))return false;
+     seen.add(row[0]);bytes+=BoundedPlanCache.estimate(row[0],{best:row[1]});if(bytes>MAX_PLAN_CACHE_BYTES)return false;
+    }
+    // Clone only validated plain scalar data; import never retains caller objects.
+    for(const [key,best] of records)cache.set(key,{best:best===null?null:JSON.parse(JSON.stringify(best)),baseline:null,imported:true});
+    return true;
+   },
+   stats(){return {closed:scope.closed,entries:cache.size,estimatedBytes:cache.bytes,hits:cache.hits,misses:cache.misses,evictions:cache.evictions,rejectedImports:scope.rejectedImports,textEntries:scope.textCache?.size||0,estimatedTextBytes:scope.textCache?.bytes||0,textHits:scope.textHits,textMisses:scope.textMisses,warmedTexts:scope.warmedTexts,planContextChanges:scope.planContextChanges,protectedPlans:cache.anchors?.keys.size||0,protectedPlanBytes:cache.anchors?.bytes||0,protectedTexts:scope.textCache?.anchors?.keys.size||0,protectedTextBytes:scope.textCache?.anchors?.bytes||0};}
+  });
+ }
+ function exchangeKey(doc,planKey,tokens,options){
+  const scope=planExchangesByDoc.get(doc);
+  if(!scope||scope.closed||doc.fonts?.status!=='loaded')return null;
+  // The complete independently measured token vector is the witness, not
+  // a sampled font fingerprint or a quantized hash. Reject unexpected
+  // objects/nonfinite values rather than serialize them ambiguously.
+  // Encode repeated token field names once per distinct record shape.
+  // This is a reversible, lossless representation; no font-metric rounding
+  // or probabilistic hash is used to accept another document's plan.
+  const shapes=[],shapeIds=new Map(),vector=[];
+  let lastFields=null,lastId=-1;
+  for(const token of tokens){
+   const fields=Object.keys(token);
+   let id;
+   // Compare all keys in order; preserve exact witness serialization.
+   if(lastFields&&fields.length===lastFields.length&&fields.every((field,i)=>field===lastFields[i]))id=lastId;
+   else{
+    const shapeKey=JSON.stringify(fields);id=shapeIds.get(shapeKey);
+    if(id===undefined){id=shapes.length;shapes.push(fields);shapeIds.set(shapeKey,id);}
+    lastFields=fields;lastId=id;
+   }
+   const record=[id];
+   for(const field of fields){const value=token[field];
+    if(value!==null&&typeof value!=='string'&&typeof value!=='boolean'&&
+       !(typeof value==='number'&&Number.isFinite(value)))return null;
+    // JSON normalizes negative zero. Preserve it explicitly so the numeric
+    // witness is exact even for unusual future token measurements.
+    record.push(Object.is(value,-0)?[]:value);
+   }
+   vector.push(record);
+  }
+  return {scope,key:JSON.stringify([planKey,options.fontSize,options.allowTracking,shapes,vector])};
+ }
+ function exchangeLookup(witness,tokens,width,indent,options){
+  if(!witness)return undefined;
+  const stored=witness.scope.cache.get(witness.key);
+  if(!stored)return undefined;
+  if(stored.best===null)return {best:null,baseline:null};
+  if(stored.imported&&!verifyImportedPlan(stored.best,tokens,width,indent,options)){witness.scope.cache.delete(witness.key);witness.scope.cache.hits--;witness.scope.cache.misses++;witness.scope.rejectedImports++;return undefined;}
+  // Rebind the receiver's own tokens. Only scalar plan records cross the
+  // document boundary, and each rendered instance has its own line records.
+  return {best:{...stored.best,lines:stored.best.lines.map(l=>({...l})),_tokens:tokens},baseline:null};
+ }
+ function exchangePublish(witness,choice,allowNegative=false){
+  if(!witness||witness.scope.closed||!choice||choice.baseline)return;
+  if(!choice.best){if(allowNegative)witness.scope.cache.set(witness.key,{best:null,baseline:null});return;}
+  const {_tokens,...plan}=choice.best;
+  witness.scope.cache.set(witness.key,{best:{...plan,lines:plan.lines.map(l=>({...l}))},baseline:null});
  }
  // Pretext-inspired two-stage pipeline: tokenize / locate legal word breaks
  // once per *text*, independently of fonts and column widths. All actual glyph
@@ -185,8 +334,24 @@
  // A prepared paragraph is independent of the current column width. Its
  // styled runs and Canvas-measured boxes are retained across width-only
  // repagination; no DOM measurement is performed by the Knuth-Plass DP.
- let measuredParagraphCache = new WeakMap();
- let eligibilityCache = new WeakMap();
+ // Document-local weak node caches: invalidation of a measuring iframe
+ // must not evict a still-valid visible or neighbouring iframe's entries.
+ const paragraphCachesByDoc=new WeakMap(),paragraphCacheIdentityByNode=new WeakMap();
+ function paragraphCaches(doc){
+  let caches=paragraphCachesByDoc.get(doc);
+  if(!caches){caches={identity:{},measured:new WeakMap(),eligible:new WeakMap()};paragraphCachesByDoc.set(doc,caches);}
+  return caches;
+ }
+ function paragraphCachesForNode(p,doc){
+  const caches=paragraphCaches(doc);
+  if(paragraphCacheIdentityByNode.get(p)!==caches.identity){
+   // A node adopted out and back must not recover stale measurements from
+   // its earlier document. The identity contains no DOM or cache references.
+   caches.measured.delete(p);caches.eligible.delete(p);
+   paragraphCacheIdentityByNode.set(p,caches.identity);
+  }
+  return caches;
+ }
  // Reuse measured token geometry between identical, independently styled
  // paragraphs *within the same EPUB document*. The weak document key avoids
  // cross-book @font-face collisions; the small bounded map avoids retaining
@@ -204,40 +369,56 @@
  // objects. This cache tracks a conservative per-entry cost and evicts the
  // least recently used items; no retained entry affects layout correctness.
  class BoundedReusableCache extends Map {
-  constructor(maxEntries,maxBytes,estimate){super();this.maxEntries=maxEntries;
-   this.maxBytes=maxBytes;this.estimate=estimate;this.bytes=0;this.weights=new Map();this.evictions=0;}
+  constructor(maxEntries,maxBytes,estimate,scanResistant=false){super();this.maxEntries=maxEntries;
+   this.maxBytes=maxBytes;this.estimate=estimate;this.bytes=0;this.weights=new Map();this.evictions=0;this.anchors=scanResistant?new ScanAnchors(maxEntries,maxBytes):null;}
   get(key){const value=super.get(key);
    if(value!==undefined){super.delete(key);super.set(key,value);}
    return value;}
   delete(key){const weight=this.weights.get(key);
    if(weight!==undefined){this.bytes-=weight;this.weights.delete(key);}
-   return super.delete(key);}
-  clear(){super.clear();this.weights.clear();this.bytes=0;}
+   this.anchors?.remove(key);return super.delete(key);}
+  clear(){super.clear();this.weights.clear();this.bytes=0;this.anchors?.clear();}
   set(key,value){if(super.has(key))this.delete(key);
    const weight=this.estimate(key,value);
    if(weight>this.maxBytes)return this;
-   super.set(key,value);this.weights.set(key,weight);this.bytes+=weight;
+   super.set(key,value);this.weights.set(key,weight);this.bytes+=weight;this.anchors?.admit(key,weight);
    while(this.size>this.maxEntries||this.bytes>this.maxBytes){
-    this.delete(super.keys().next().value);this.evictions++;}
+    this.delete(this.anchors?this.anchors.victim(this):super.keys().next().value);this.evictions++;}
    return this;}
  }
  // Every character in this deliberately narrow BMP repertoire is a single
  // grapheme. If a paragraph includes supplementary Han, combining marks,
  // emoji, ZWJ or arbitrary scripts, retain Intl.Segmenter's exact behavior.
  const FAST_SIMPLE_HAN = /^[\u3400-\u9fff\uf900-\ufaff\x20-\x7e\t\n\r\f，。、…！？；：‘’“”（）《》【】「」『』—·﹐﹑﹒]+$/u;
+ // Cache only character classes, not paragraph content. The narrow BMP
+ // admission rule means each input unit has one deterministic class. Zero
+ // is the uninitialized sentinel; all values are independent of fonts.
+ const simpleClassCodes=new Uint8Array(65536),simpleClasses=['','western','space','cjk','math','code','note'];
  const HAS_SEGMENTER = typeof Intl !== 'undefined' && !!Intl.Segmenter;
  const graphemeSegmenter = HAS_SEGMENTER ? new Intl.Segmenter('und',{granularity:'grapheme'}) : null;
  const own = (item,prop) => Object.prototype.hasOwnProperty.call(item,prop);
  const inRange = (x,a,b) => x>=a && x<b;
  const isCJK = (s)=>HAN.test(s) || CJK_PUNCT.test(s);
  // Fast code-point edges: avoid materializing whole Western words into arrays.
- const first = str => str ? String.fromCodePoint(str.codePointAt(0)) : '';
+ const first = str => {
+  if(!str)return '';
+  const c=str.charCodeAt(0);
+  if(c>=0xd800&&c<=0xdbff&&str.length>1){const next=str.charCodeAt(1);if(next>=0xdc00&&next<=0xdfff)return str.slice(0,2);}
+  return str[0];
+ };
  const last = str => {
   if(!str)return '';
   const i=str.length-1, c=str.charCodeAt(i);
   return c>=0xdc00 && c<=0xdfff && i>0 ? str.slice(i-1) : str.slice(i);
  };
- const glyphLength = str => /^[\x00-\x7f]*$/.test(str) ? str.length : [...str].length;
+ // Count Unicode code points, not grapheme clusters, exactly as the old
+ // string iterator did. BMP text requires no array or scan for each code point.
+ const glyphLength = str => {
+  if(!/[\uD800-\uDBFF]/.test(str))return str.length;
+  let count=str.length;
+  for(let i=0;i<str.length-1;i++){const c=str.charCodeAt(i);if(c>=0xd800&&c<=0xdbff){const next=str.charCodeAt(i+1);if(next>=0xdc00&&next<=0xdfff){count--;i++;}}}
+  return count;
+ };
  const cls = (str)=> str===ATOM ? 'math' : str===CODE_ATOM ? 'code' : str===NOTE_ATOM ? 'note' : WS.test(str) ? 'space' : isCJK(str) ? 'cjk' : 'western';
  function graphemes(text){
   // ASCII-only paragraphs are common in English EPUBs. Running Intl.Segmenter
@@ -273,11 +454,16 @@
   const out=[];
   if(FAST_SIMPLE_HAN.test(text)){
    for(let i=0;i<text.length;i++){
-    const part=text[i],kind=cls(part),prev=out[out.length-1];
-    if(prev && kind==='western' && prev.kind==='western' && /[-‐‑–]$/u.test(prev.text) && part!=='-'){
+    const part=text[i],code=text.charCodeAt(i),prev=out[out.length-1];
+    let id=simpleClassCodes[code];
+    if(!id){id=simpleClasses.indexOf(cls(part));simpleClassCodes[code]=id;}
+    const kind=simpleClasses[id];
+    // FAST_SIMPLE_HAN excludes U+2010/U+2011/U+2013, so only ASCII
+    // hyphens can create these breaks in the admitted repertoire.
+    if(prev && kind==='western' && prev.kind==='western' && prev.text.endsWith('-') && part!=='-'){
      out.push({text:part,start:i,end:i+1,kind,width:0,stretch:0,shrink:0,afterStretch:0,afterShrink:0});continue;
     }
-    if(prev && kind!=='cjk' && kind!=='math' && prev.kind===kind && !(/[-‐‑–]$/u.test(part))){
+    if(prev && kind!=='cjk' && kind!=='math' && prev.kind===kind && part!=='-'){
      prev.text+=part;prev.end=i+1;
     }else out.push({text:part,start:i,end:i+1,kind,width:0,stretch:0,shrink:0,afterStretch:0,afterShrink:0});
    }
@@ -297,14 +483,36 @@
   }
   return out;
  }
+ function paragraphHyphenator(language){
+  const englishPatterns=!language || /^(en|zh|ja|ko)(?:[-_]|$)/i.test(language);
+  return englishPatterns && typeof window!=='undefined'?window.FolioHyphenation:null;
+ }
+ function sharedPreparedTextCache(shared,hyphenator){
+  if(!shared.textCache)shared.textCache=new BoundedReusableCache(
+   128,1024*1024,(k,v)=>2*k.length+152*v.length+128,shared.scanResistant);
+  if(hyphenator?.points&&(shared.hyphenator!==hyphenator||shared.hyphenPoints!==hyphenator.points)){
+   shared.textCache.clear();shared.hyphenator=hyphenator;shared.hyphenPoints=hyphenator.points;
+  }
+  return shared.textCache;
+ }
  function preparedTokens(text,hyphenator,doc){
-  let preparedTextCache=preparedTextCachesByDoc.get(doc);
-  if(!preparedTextCache){preparedTextCache=new BoundedReusableCache(
-   MAX_PREPARED_TEXT,MAX_PREPARED_TEXT_BYTES,(k,v)=>2*k.length+152*v.length+128);
-   preparedTextCachesByDoc.set(doc,preparedTextCache);}
+  const scope=planExchangesByDoc.get(doc);
+  const shared=scope&&!scope.closed&&scope.reusePreparedText?scope:null;
   const hasHyphenator=!!hyphenator?.points;
+  let preparedTextCache;
+  if(shared){
+   // Raw tokens have no font metrics, DOM nodes or page coordinates.
+   // Share only inside the opted-in chapter session; clone before measuring.
+   preparedTextCache=sharedPreparedTextCache(shared,hyphenator);
+  }else{
+   preparedTextCache=preparedTextCachesByDoc.get(doc);
+   if(!preparedTextCache){preparedTextCache=new BoundedReusableCache(
+    MAX_PREPARED_TEXT,MAX_PREPARED_TEXT_BYTES,(k,v)=>2*k.length+152*v.length+128);
+    preparedTextCachesByDoc.set(doc,preparedTextCache);}
+  }
   const key=(hasHyphenator?'hyphen|':'plain|')+text;
   let prepared=preparedTextCache.get(key);
+  if(shared){if(prepared!==undefined)shared.textHits++;else shared.textMisses++;}
   if(!prepared){
    const base=tokenize(text);
    prepared=hasHyphenator?discretionaryTokens(base,hyphenator):base;
@@ -357,36 +565,44 @@
   if(/[-‐‑–]$/u.test(x)&&!/^[0-9]/.test(y))return {penalty:65,flagged:true,kind:'hyphen'};
   return null;
  }
- function nodesFor(tokens){
-  // TeX's box/glue/penalty vocabulary is represented explicitly. A whitespace
-  // glue may end a line; an ideographic glue has zero natural width but can
-  // stretch/shrink when the browser justifies Chinese text.
-  const nodes=[];
+ // The solver and persisted-plan witness need the breakpoint table and
+ // the number of TeX nodes, not the materialized box/glue/penalty objects.
+ // Keep nodesFor's public diagnostic representation unchanged.
+ function buildDecomposition(tokens,materialize){
+  const nodes=materialize?[]:null;
+  let nodeCount=0;
   const breaks=[{i:0,penalty:0,flagged:false,kind:'start'}];
   for(let i=0;i<tokens.length;i++){
-   const t=tokens[i];
-   if(t.kind==='space') nodes.push({type:'glue',width:t.width,stretch:t.stretch,shrink:t.shrink,start:t.start,end:t.end});
-   else nodes.push({type:'box',width:t.width,start:t.start,end:t.end});
+   const t=tokens[i];nodeCount++;
+   if(nodes){
+    if(t.kind==='space')nodes.push({type:'glue',width:t.width,stretch:t.stretch,shrink:t.shrink,start:t.start,end:t.end});
+    else nodes.push({type:'box',width:t.width,start:t.start,end:t.end});
+   }
    if(i===tokens.length-1)break;
    const possible=breakAfter(t,tokens[i+1]);
    if(!possible)continue;
    if(possible.kind==='ideographic'){
-    nodes.push({type:'glue',width:0,stretch:t.afterStretch,shrink:t.afterShrink,start:t.end,end:t.end});
+    nodeCount++;
+    if(nodes)nodes.push({type:'glue',width:0,stretch:t.afterStretch,shrink:t.afterShrink,start:t.end,end:t.end});
    }else if(possible.kind==='hyphen'||possible.kind==='discretionary'){
-    nodes.push({type:'penalty',width:0,penalty:possible.penalty,flagged:true,start:t.end,end:t.end});
+    nodeCount++;
+    if(nodes)nodes.push({type:'penalty',width:0,penalty:possible.penalty,flagged:true,start:t.end,end:t.end});
    }
    breaks.push({i:i+1,pos:t.end,...possible});
   }
   breaks.push({i:tokens.length,pos:tokens.at(-1)?.end||0,penalty:-10000,flagged:false,kind:'end'});
-  return {nodes,breaks};
+  return {nodes:nodes||{length:nodeCount},breaks};
  }
+ function nodesFor(tokens){return buildDecomposition(tokens,true);}
+ function solverDecomposition(tokens){return buildDecomposition(tokens,false);}
  // Allocate contiguous, numerically typed prefix columns. The DP performs
  // random prefix subtraction repeatedly; Float64 preserves subpixel math,
  // while UInt32 is sufficient for token/glyph counts (< 2500 per paragraph).
  // This avoids array growth, .at(-1) lookup and short-lived number boxing.
  function summarize(tokens){
   const n=tokens.length,size=n+1;
-  const w=new Float64Array(size),st=new Float64Array(size),sh=new Float64Array(size);
+  const w=new Float64Array(size),sh=new Float64Array(size);
+  const edgeFlags=new Uint8Array(n);let previousPunctuation=false;
   const spaces=new Uint32Array(size),spaceWidth=new Float64Array(size);
   const cjkGaps=new Uint32Array(size),cjkCap=new Float64Array(size);
   const letters=new Uint32Array(size),punctCap=new Float64Array(size);
@@ -398,7 +614,12 @@
    punctFixed[k]=punctFixed[i]+(t.punctBase||0);
    punctAim[k]=punctAim[i]+(t.punctAim||0);
    edgeCap[k]=edgeCap[i]+(t.edgeKern||0);
-   st[k]=st[i]+(t.stretch||0)+(t.afterStretch||0);
+   // These edge properties depend on the measured token sequence, not the
+   // line width. Compute once per paragraph rather than per candidate line.
+   const punctuation=isZhPunctuation(last(t.text));
+   edgeFlags[i]=(PUNCT_OPEN.has(first(t.text))?1:0)|
+    (i>0&&previousPunctuation&&punctuation&&tokens[i-1].end===t.start?2:0);
+   previousPunctuation=punctuation;
    sh[k]=sh[i]+(t.shrink||0)+(t.afterShrink||0);
    spaces[k]=spaces[i]+(space?1:0);
    spaceWidth[k]=spaceWidth[i]+(space?t.width:0);
@@ -406,7 +627,7 @@
    cjkCap[k]=cjkCap[i]+(t.afterStretch||0);
    letters[k]=letters[i]+(space?1:glyphLength(t.text));
   }
-  return {w,st,sh,spaces,spaceWidth,cjkGaps,cjkCap,letters,punctCap,punctFixed,punctAim,edgeCap};
+  return {w,sh,spaces,spaceWidth,cjkGaps,cjkCap,letters,punctCap,punctFixed,punctAim,edgeCap,edgeFlags};
  }
  // Use one coherent physical glue model in the DP and in the renderer.
  // Western spaces may shrink/stretch; Han--Han gaps may only expand. Compare
@@ -449,7 +670,7 @@
   // first minimum, exactly as Set's insertion order did.
   const clamped=Math.max(-maxCJKCompress,Math.min(maxCJK,missing));
   const preferred=Math.min(maxCJK,Math.max(0,missing-spaces*naturalSpace*.16));
-  let best=null;
+  let found=false,bestCost,bestStretch,bestSpace,bestRatio;
   for(let i=0;i<14;i++){
    let stretch;
    if(i===0)stretch=0;
@@ -472,24 +693,24 @@
    const squeezed=wr<-.16?100+6000*(Math.abs(wr)-.16)**2:0;
    const cjkBad=(stretch<0?300:165)*cr**3;
    const cost=westBad+river+squeezed+cjkBad;
-   if(best===null||cost<best.badness){
-    best={justify:true,justifyMode:Math.abs(stretch)>.035?'mixed':'spaces',
-     wordSpacing:perSpace,cjkSpacing:stretch/cjkGaps,
-     ratio:Math.max(abs,cr),badness:cost};
+   if(!found||cost<bestCost){
+    found=true;bestCost=cost;bestStretch=stretch;bestSpace=perSpace;bestRatio=Math.max(abs,cr);
    }
   }
-  return best;
+  return found?{justify:true,justifyMode:Math.abs(bestStretch)>.035?'mixed':'spaces',
+   wordSpacing:bestSpace,cjkSpacing:bestStretch/cjkGaps,ratio:bestRatio,badness:bestCost}:null;
  }
  // The same safe punctuation capacities participate in both the dynamic
  // program and the DOM renderer. Only the selected fraction of each pair is
  // applied; mark shapes and semantic text are never scaled or substituted.
- function lineMetrics(tokens,prefix,from,to,goal,final,alignment,fontSize=20,allowTracking=true,paragraphIndent=0){
+ function lineMetrics(tokens,prefix,from,to,goal,final,alignment,fontSize=20,allowTracking=true,paragraphIndent=0,scoreOnly=false){
   let start=from,end=to;
   while(start<end&&tokens[start].kind==='space')start++;
   while(end>start&&tokens[end-1].kind==='space')end--;
   if(start>=end)return null;
   const tail=tokens[end-1];
-  const leadingOpen=PUNCT_OPEN.has(first(tokens[start]?.text||''));
+  const flags=prefix.edgeFlags;
+  const leadingOpen=flags?!!(flags[start]&1):PUNCT_OPEN.has(first(tokens[start]?.text||''));
   // When the EPUB indents the first line, a small optical hang can sit
   // safely *inside that indent* even when the chosen font has almost no
   // empty leading side-bearing. Ordinary unindented column starts never
@@ -499,8 +720,8 @@
   // CLReq §6.1.3: do not apply line-end hanging to punctuation that
   // immediately follows another punctuation mark. A run such as 。” or ？！”
   // should be composed as one cluster, not protrude its final closing mark.
-  const previousToken=tokens[end-2];
-  const adjacentPunctuation=!!(previousToken && previousToken.end===tail.start &&
+  const previousToken=flags?null:tokens[end-2];
+  const adjacentPunctuation=flags?!!(flags[end-1]&2):!!(previousToken && previousToken.end===tail.start &&
     isZhPunctuation(last(previousToken.text)) && isZhPunctuation(last(tail.text)));
   // An optical ink hang is allowed only for a single mark on a sufficiently
   // full, non-final line. It is not a second punctuation-pair compression;
@@ -524,9 +745,9 @@
   // Paint only the remaining empty bearing toward the edge, never stretch or
   // shift the Han glyph, and cap to 0.32em for a natural pause-mark gap.
   // Relative positioning changes paint but not Knuth-Plass line measures.
-  const paintShift=opticalEnd>0 && tail.opticalInkRight>opticalEnd
+  const paintShift=!scoreOnly && opticalEnd>0 && tail.opticalInkRight>opticalEnd
    ?Math.min(fontSize*.32,Math.max(0,tail.opticalInkRight-opticalEnd-fontSize*.075)):0;
-  const opticalChar=opticalEnd>.02?(tail.opticalChar||''):'';
+  const opticalChar=!scoreOnly&&opticalEnd>.02?(tail.opticalChar||''):'';
   const naturalWidth=coreWidth-additionalInkHang;
   // Even maximum measured punctuation contraction cannot make this line fit.
   // Reject it BEFORE trying up to four expensive glue distributions. The
@@ -569,7 +790,7 @@
     if(allowTracking && glyphCount>=28 && missing>spaces*naturalSpace*.24)
      tracking=Math.min(fontSize*.014,(missing-spaces*naturalSpace*.24)/glyphCount);
     const fit=fitMixedGlue(missing-tracking*glyphCount,spaces,naturalSpace,0,0);
-    if(fit)properties={...fit,badness:fit.badness+3500*(tracking/fontSize)**2};
+    if(fit){properties=fit;properties.badness+=3500*(tracking/fontSize)**2;}
     else if(missing>=-.35){tracking=0;const q=missing/(spaces*naturalSpace);properties={justify:true,justifyMode:'spaces',wordSpacing:missing/spaces,cjkSpacing:0,ratio:q,badness:3800+6000*Math.max(0,q-.92)**2};}
     else return null;
    }else if(missing>=-.35){properties.badness=50000+20000*relativeShortfall**2;}
@@ -585,7 +806,15 @@
     properties.badness+=Math.min(155,24+punctCapacity*7)*Math.pow(ratio-target,2);
     if(ratio>.77)properties.badness+=125*Math.pow((ratio-.77)/.23,2);
    }
-   return {...properties,tracking,glyphCount,width,missing,spaces,naturalSpace,
+   // Candidate scoring (local and worker) needs no paint geometry. Keep every field
+   // used by fitness, score and candidate selection, but omit paint metadata.
+   if(scoreOnly)return {justify:properties.justify,ratio:properties.ratio,badness:properties.badness,
+    width,missing,spaces,naturalSpace,cjkGaps,goal,fontSize,
+    wordSpacing:properties.wordSpacing,cjkSpacing:properties.cjkSpacing};
+   return {justify:properties.justify,justifyMode:properties.justifyMode,
+    wordSpacing:properties.wordSpacing,cjkSpacing:properties.cjkSpacing,
+    ratio:properties.ratio,badness:properties.badness,
+    tracking,glyphCount,width,missing,spaces,naturalSpace,
     cjkGaps,goal,opticalEnd,paintShift,opticalChar,punctStart,
     punctStartChar:punctStart>0?first(tokens[start].text):'',fontSize,
     punctRatio:ratio,punctCompression:punctFixed+punctCapacity*ratio,punctCapacity,
@@ -633,12 +862,12 @@
   if(line.ratio<=.42)return 2;
   return 3;
  }
- function score(prev,line,entry,final){
+ function score(prev,line,entry,final,lineFit=fitness(line)){
   let cost=prev.cost+12+Math.min(100000,line.badness);
   if(entry.kind==='discretionary')cost+=230;
   else if(entry.kind==='hyphen')cost+=45;
   else if(entry.penalty>0)cost+=entry.penalty*.30;
-  if(Math.abs(fitness(line)-prev.fit)>1)cost+=115;
+  if(Math.abs(lineFit-prev.fit)>1)cost+=115;
   if(prev.flagged && entry.flagged)cost+=390;
   // Paragraph-level rhythm: a third or fourth consecutive hyphenated line
   // reads like a broken word ladder. Penalize runs beyond two rather than
@@ -696,32 +925,68 @@
  // document and discarded on typography, font, or chapter invalidation.
  function beginOptimization(tokens,width,firstIndent=0,options={}){
   if(!tokens.length)return null;
-  const decomposition=options.geometry?.decomposition||nodesFor(tokens);
+  const decomposition=options.geometry?.decomposition||solverDecomposition(tokens);
   const {breaks}=decomposition,prefix=options.geometry?.prefix||summarize(tokens);
   if(breaks.length<2)return null;
-  const dp=Array.from({length:breaks.length},()=>[null,null,null,null]);
+  // Allocate the four fitness slots only when a breakpoint becomes reachable.
+  // Untouched and unreachable rows remain null, including in the worker clone.
+  const dp=new Array(breaks.length).fill(null);dp[0]=[null,null,null,null];
   const live=new Uint8Array(breaks.length);live[0]=1;
   dp[0][1]={cost:0,prev:-1,fit:1,flagged:false,target:width};
   return {tokens,width,firstIndent,options,decomposition,breaks,prefix,dp,live,
    k:1,j:0,steps:0,slices:0,startedAt:Date.now()};
  }
+ // Reconstruct a saved candidate path from freshly measured inputs in
+ // linear time in the number of selected lines. The disk never supplies
+ // trusted optical parameters. This verifies feasibility and cost of the
+ // stored path, not global optimality against malicious same-origin edits.
+ function canonicalLineRecord(tokens,from,to,node,final){return {from:from,to:to,
+     start:from?tokens[from]?.start:0,
+     end:tokens[to-1]?.end||0,ratio:node.ratio,justify:node.metrics?.justify||false,
+     width:node.metrics?.width,goal:node.metrics?.goal,spaceCount:node.metrics?.spaces||0,naturalSpace:node.metrics?.naturalSpace||0,badness:node.metrics?.badness,cost:node.cost,
+     justifyMode:node.metrics?.justifyMode||'none',wordSpacing:node.metrics?.wordSpacing||0,
+     cjkSpacing:node.metrics?.cjkSpacing||0,tracking:node.metrics?.tracking||0,glyphCount:node.metrics?.glyphCount||0,opticalEnd:node.metrics?.opticalEnd||0,paintShift:node.metrics?.paintShift||0,opticalChar:node.metrics?.opticalChar||'',punctStart:node.metrics?.punctStart||0,punctStartChar:node.metrics?.punctStartChar||'',punctRatio:node.metrics?.punctRatio||0,punctCompression:node.metrics?.punctCompression||0,bracketRatio:node.metrics?.bracketRatio||0,bracketCompression:node.metrics?.bracketCompression||0,
+     hyphenate:!final && !!tokens[to-1]?.hyphenBreak};}
+ function verifyImportedPlan(plan,tokens,width,indent,options){
+  if(!plan||!validStoredPlan(plan,tokens.length))return false;
+  const decomposition=options.geometry?.decomposition||solverDecomposition(tokens),prefix=options.geometry?.prefix||summarize(tokens),breaks=decomposition.breaks;
+  if(plan.breakpoints!==breaks.length||plan.nodes!==decomposition.nodes.length)return false;
+  let previous={cost:0,fit:1,flagged:false,target:width},j=0;
+  for(let i=0;i<plan.lines.length;i++){
+   const saved=plan.lines[i],final=i===plan.lines.length-1;
+   if(saved.from!==breaks[j].i)return false;
+   let k=j+1;while(k<breaks.length&&breaks[k].i<saved.to)k++;
+   if(k>=breaks.length||breaks[k].i!==saved.to||k-j>144||final!==(k===breaks.length-1))return false;
+   const goal=width-(j===0?indent:0),m=lineMetrics(tokens,prefix,saved.from,saved.to,goal,final,options.align||'start',options.fontSize||20,options.allowTracking!==false,j===0?indent:0);
+   if(!m||!Number.isFinite(m.badness)||(!final&&m.justify&&m.ratio>3))return false;
+   const node={cost:score(previous,m,breaks[k],final),fit:fitness(m),flagged:breaks[k].flagged,hyphenStreak:breaks[k].flagged?(previous.hyphenStreak||0)+1:0,target:width,ratio:m.ratio,metrics:m};
+   const expected=canonicalLineRecord(tokens,saved.from,saved.to,node,final);
+   if(!Object.keys(expected).every(key=>expected[key]===saved[key]))return false;
+   previous=node;j=k;
+  }
+  return previous.cost===plan.cost&&j===breaks.length-1;
+ }
  function finishOptimization(task){
-  const {tokens,decomposition,breaks,dp}=task;
+  const {tokens,decomposition,breaks,dp,prefix,width,firstIndent,options}=task;
    const finalIndex=breaks.length-1;
-   const best=dp[finalIndex].filter(Boolean).sort((a,b)=>a.cost-b.cost)[0];
+   let best=null;
+   const finalRow=dp[finalIndex];
+   if(finalRow)for(const candidate of finalRow){if(candidate&&(!best||candidate.cost<best.cost))best=candidate;}
    if(!best)return null;
    const lines=[];let index=finalIndex,node=best;
    while(index>0){
     if(!node||node.prev<0)return null;
-    lines.push({from:breaks[node.prev].i,to:breaks[index].i,
-     start:breaks[node.prev].i?tokens[breaks[node.prev].i]?.start:0,
-     end:tokens[breaks[index].i-1]?.end||0,ratio:node.ratio,justify:node.metrics?.justify||false,
-     width:node.metrics?.width,goal:node.metrics?.goal,spaceCount:node.metrics?.spaces||0,naturalSpace:node.metrics?.naturalSpace||0,badness:node.metrics?.badness,cost:node.cost,
-     justifyMode:node.metrics?.justifyMode||'none',wordSpacing:node.metrics?.wordSpacing||0,
-     cjkSpacing:node.metrics?.cjkSpacing||0,tracking:node.metrics?.tracking||0,glyphCount:node.metrics?.glyphCount||0,opticalEnd:node.metrics?.opticalEnd||0,paintShift:node.metrics?.paintShift||0,opticalChar:node.metrics?.opticalChar||'',punctStart:node.metrics?.punctStart||0,punctStartChar:node.metrics?.punctStartChar||'',punctRatio:node.metrics?.punctRatio||0,punctCompression:node.metrics?.punctCompression||0,bracketRatio:node.metrics?.bracketRatio||0,bracketCompression:node.metrics?.bracketCompression||0,
-     hyphenate:index!==finalIndex && !!tokens[breaks[index].i-1]?.hyphenBreak});
-    const prevIndex=node.prev;
-    node=dp[prevIndex][node.prevFit];index=prevIndex;
+    const prevIndex=node.prev,previous=dp[prevIndex][node.prevFit];
+    const from=breaks[prevIndex].i,to=breaks[index].i,final=index===finalIndex;
+    const indent=prevIndex===0?firstIndent:0;
+    // Only the chosen path needs paint geometry. Recompute from the same
+    // measured prefix and check its exact score before publishing a line.
+    const metrics=lineMetrics(tokens,prefix,from,to,width-indent,final,
+     options.align||'start',options.fontSize||20,options.allowTracking!==false,indent);
+    if(!metrics||!previous||fitness(metrics)!==node.fit||
+       metrics.ratio!==node.ratio||score(previous,metrics,breaks[index],final,node.fit)!==node.cost)return null;
+    lines.push(canonicalLineRecord(tokens,from,to,{...node,metrics},final));
+    node=previous;index=prevIndex;
    }
    lines.reverse();
    // A paragraph containing only one achievable line needs no DOM changes.
@@ -729,40 +994,81 @@
    return {lines,breakpoints:breaks.length,cost:best.cost,tolerance:3,nodes:decomposition.nodes.length,_tokens:tokens};
 
  }
- function advanceOptimization(task,budgetMs=8){
+ // Worker output is a compact numerical path, not authoritative geometry.
+ function finishWorkerPath(task){
+  const {breaks,dp}=task;let index=breaks.length-1;
+  let best=null;const row=dp[index];
+  if(row)for(const candidate of row){if(candidate&&(!best||candidate.cost<best.cost))best=candidate;}
+  if(!best)return null;
+  const ends=[],costs=[];let node=best;
+  while(index>0){
+   if(!node||node.prev<0||node.prev>=index)return null;
+   ends.push(index);costs.push(node.cost);
+   index=node.prev;node=dp[index]?.[node.prevFit];
+  }
+  if(ends.length<2)return null;
+  return {ends:Uint32Array.from(ends.reverse()),costs:Float64Array.from(costs.reverse()),breakpoints:breaks.length,nodes:task.decomposition.nodes.length};
+ }
+ // Recompute every line from the untouched local geometry. Reject a malformed
+ // path or any mismatching cumulative cost before publishing a canonical plan.
+ function materializeWorkerPath(path,task){
+  const {tokens,width,firstIndent:indent,options,breaks,prefix,decomposition}=task;
+  if(!path||!(path.ends instanceof Uint32Array)||!(path.costs instanceof Float64Array)||
+     path.ends.length<2||path.ends.length>4096||path.ends.length!==path.costs.length||
+     path.breakpoints!==breaks.length||path.nodes!==decomposition.nodes.length)return null;
+  let previous={cost:0,fit:1,flagged:false,target:width},j=0;const lines=[];
+  for(let i=0;i<path.ends.length;i++){
+   const k=path.ends[i],final=i===path.ends.length-1;
+   if(k<=j||k>=breaks.length||k-j>144||final!==(k===breaks.length-1))return null;
+   const from=breaks[j].i,to=breaks[k].i,goal=width-(j===0?indent:0);
+   const m=lineMetrics(tokens,prefix,from,to,goal,final,options.align||'start',options.fontSize||20,options.allowTracking!==false,j===0?indent:0);
+   if(!m||!Number.isFinite(m.badness)||(!final&&m.justify&&m.ratio>3))return null;
+   const node={cost:score(previous,m,breaks[k],final),fit:fitness(m),flagged:breaks[k].flagged,hyphenStreak:breaks[k].flagged?(previous.hyphenStreak||0)+1:0,target:width,ratio:m.ratio,metrics:m};
+   if(node.cost!==path.costs[i])return null;
+   lines.push(canonicalLineRecord(tokens,from,to,node,final));previous=node;j=k;
+  }
+  const plan={lines,breakpoints:breaks.length,cost:previous.cost,tolerance:3,nodes:decomposition.nodes.length,_tokens:tokens};
+  return validStoredPlan(plan,tokens.length)?plan:null;
+ }
+ function advanceOptimization(task,budgetMs=8,deadlineMs=null){
   if(!task)return {finished:true,plan:null};
   const {tokens,width,firstIndent,options,breaks,prefix,dp,live}=task;
   const clock=typeof performance!=='undefined'&&performance.now?()=>performance.now():()=>Date.now();
-  const deadline=clock()+Math.max(.5,budgetMs);
+  const deadline=Number.isFinite(deadlineMs)?deadlineMs:clock()+Math.max(.5,budgetMs);
   let examined=0;
+  const widthLimit=width*1.22+35,alignment=options.align||'start',fontSize=options.fontSize||20,allowTracking=options.allowTracking!==false;
   while(task.k<breaks.length){
    const k=task.k,b=breaks[k],final=k===breaks.length-1;
    for(let j=task.j;j>=0&&k-j<=144;j--){
     task.j=j-1; // checkpoint AFTER this candidate, never score it twice
     const left=breaks[j];
     const rawWidth=prefix.w[b.i]-prefix.w[left.i];
-    if(rawWidth>width*1.22+35 && j<k-1){
+    if(rawWidth>widthLimit && j<k-1){
      const contraction=(prefix.punctCap[b.i]-prefix.punctCap[left.i])+
       (prefix.punctFixed[b.i]-prefix.punctFixed[left.i])+
       (prefix.edgeCap[b.i]-prefix.edgeCap[left.i])+
       (prefix.sh[b.i]-prefix.sh[left.i]);
-     if(rawWidth-contraction>width*1.22+35){task.j=-1;break;}
+     if(rawWidth-contraction>widthLimit){task.j=-1;break;}
     }
     if(live[j]){
      const reachable=dp[j];
      const goal=width-(j===0?firstIndent:0);
-     const line=lineMetrics(tokens,prefix,left.i,b.i,goal,final,options.align||'start',options.fontSize||20,options.allowTracking!==false,j===0?firstIndent:0);
+     const line=lineMetrics(tokens,prefix,left.i,b.i,goal,final,alignment,fontSize,allowTracking,j===0?firstIndent:0,true);
      if(line && Number.isFinite(line.badness) && (final || !line.justify || line.ratio<=3)){
       const nextFit=fitness(line);
+      const targetRow=dp[k]||(dp[k]=[null,null,null,null]);
+      const existing=targetRow[nextFit];
+      let bestFit=-1,bestCost=existing?.cost;
       for(let f=0;f<4;f++){
        const previous=reachable[f];if(!previous)continue;
-       const cost=score(previous,line,b,final);
-       const existing=dp[k][nextFit];
-       if(!existing||cost<existing.cost){
-        dp[k][nextFit]={cost,prev:j,prevFit:f,fit:nextFit,flagged:b.flagged,
-         hyphenStreak:b.flagged?(previous.hyphenStreak||0)+1:0,
-         target:width,ratio:line.ratio,metrics:line};live[k]=1;
-       }
+       const cost=score(previous,line,b,final,nextFit);
+       if((!existing&&bestFit<0)||cost<bestCost){bestCost=cost;bestFit=f;}
+      }
+      if(bestFit>=0){
+       const previous=reachable[bestFit];
+       targetRow[nextFit]={cost:bestCost,prev:j,prevFit:bestFit,fit:nextFit,flagged:b.flagged,
+        hyphenStreak:b.flagged?(previous.hyphenStreak||0)+1:0,
+        target:width,ratio:line.ratio,metrics:line};live[k]=1;
       }
      }
     }
@@ -779,6 +1085,122 @@
   }
   task.slices++;
   return {finished:true,plan:finishOptimization(task),examined};
+ }
+ // Only an already measured, unfinished numerical frontier may cross the
+ // worker boundary. No document, styled runs, font loading, or DOM enters it.
+ // Generate the worker from the same pure functions, not a second solver.
+ let solverWorker=null,solverFlight=null,solverIdle=0,solverDisabled=false,solverSerial=0;
+ function closeSolverWorker(disable=false){
+  clearTimeout(solverIdle);solverIdle=0;
+  if(disable)solverDisabled=true;
+  if(solverWorker){solverWorker.terminate();solverWorker=null;}
+  if(solverFlight)solverFlight.finish(null);
+ }
+ function getSolverWorker(){
+  if(solverDisabled||typeof Worker!=='function'||typeof Blob!=='function'||typeof URL?.createObjectURL!=='function')return null;
+  if(solverWorker)return solverWorker;
+  let url;
+  try{
+   const declarations=[`const PUNCT_OPEN=new Set(${JSON.stringify([...PUNCT_OPEN])});`,
+    `const PUNCT_CLOSE=new Set(${JSON.stringify([...PUNCT_CLOSE])});`,
+    `const PUNCT_STOP=new Set(${JSON.stringify([...PUNCT_STOP])});`,
+    `const MIXED_CJK_RATIOS=${JSON.stringify(MIXED_CJK_RATIOS)};`,
+    `const first=${first.toString()};`,`const last=${last.toString()};`,
+    `const isZhPunctuation=${isZhPunctuation.toString()};`];
+   const code=['"use strict";',...declarations,...[fitMixedGlue,lineMetrics,fitness,score,finishWorkerPath,advanceOptimization].map(f=>f.toString()),
+    `const finishOptimization=finishWorkerPath;self.onmessage=({data:{id,task}})=>{try{task.pathOnly=true;const r=advanceOptimization(task,Infinity);const path=r.plan;self.postMessage({id,path},path?[path.ends.buffer,path.costs.buffer]:[]);}catch(e){self.postMessage({id,failed:true});}};`].join('\n');
+   url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+   const w=new Worker(url);solverWorker=w;
+   w.onmessage=e=>{if(solverWorker!==w)return;const f=solverFlight;if(!f||e.data?.id!==f.id)return;f.finish(e.data.failed?null:e.data.path);};
+   w.onerror=e=>{if(solverWorker===w){e.preventDefault();closeSolverWorker(true);}};
+   w.onmessageerror=()=>{if(solverWorker===w)closeSolverWorker(true);};
+   return w;
+  }catch(e){solverDisabled=true;return null;}
+  finally{if(url)URL.revokeObjectURL(url);}
+ }
+ // The worker is path-only: precomputed edge flags replace text and source
+ // offsets, and score-only lineMetrics never reads paint-only ink metadata.
+ // Preserve the text/offset fallback if an older geometry has no edge flags.
+ // Reuse two empty, read-only token shapes within each snapshot. Structured
+ // clone preserves their identity; neither worker solver mutates tokens.
+ function solverSnapshot(task){
+  const hasFlags=!!task.prefix.edgeFlags,plain={},space={kind:'space'};
+  const tokens=task.tokens.map(t=>{
+   const isSpace=t.kind==='space';
+   if(hasFlags&&!t.hyphenBreak&&!t.hyphenWidth&&!t.punctStart&&!t.punctKern&&
+    !t.punctBase&&!t.punctAim&&!t.edgeKern&&!t.afterAuto&&!t.afterStretch&&
+    !t.afterShrink&&!t.opticalEnd&&!t.opticalExtra)return isSpace?space:plain;
+   const x=hasFlags?(isSpace?{kind:'space'}:{}):{text:t.text,kind:t.kind,start:t.start,end:t.end};
+   if(t.hyphenBreak)x.hyphenBreak=t.hyphenBreak;
+   if(t.hyphenWidth)x.hyphenWidth=t.hyphenWidth;
+   if(t.punctStart)x.punctStart=t.punctStart;
+   if(t.punctKern)x.punctKern=t.punctKern;
+   if(t.punctBase)x.punctBase=t.punctBase;
+   if(t.punctAim)x.punctAim=t.punctAim;
+   if(t.edgeKern)x.edgeKern=t.edgeKern;
+   if(t.afterAuto)x.afterAuto=t.afterAuto;
+   if(t.afterStretch)x.afterStretch=t.afterStretch;
+   if(t.afterShrink)x.afterShrink=t.afterShrink;
+   if(t.opticalEnd)x.opticalEnd=t.opticalEnd;
+   if(t.opticalExtra)x.opticalExtra=t.opticalExtra;
+   return x;
+  });
+  const {st:unusedStretch,...prefix}=task.prefix;
+  // Path-only workers need predecessor links for every row, and only the
+  // score inputs for rows still in the exact 144-breakpoint search window.
+  // Do not change the original local frontier, including its paint geometry.
+  const oldest=Math.max(0,task.k-144),dp=task.dp.map((row,i)=>row?row.map(node=>{
+   if(!node)return null;
+   const link={cost:node.cost,prev:node.prev,prevFit:node.prevFit};
+   if(i<oldest)return link;
+   const m=node.metrics;
+   return {...link,fit:node.fit,flagged:node.flagged,hyphenStreak:node.hyphenStreak,
+    ...(m?{metrics:{justify:m.justify,ratio:m.ratio,cjkGaps:m.cjkGaps,cjkSpacing:m.cjkSpacing,
+     spaces:m.spaces,naturalSpace:m.naturalSpace,wordSpacing:m.wordSpacing,missing:m.missing}}:{})};
+  }):null);
+  return {tokens,width:task.width,firstIndent:task.firstIndent,
+   options:{align:task.options.align,fontSize:task.options.fontSize,allowTracking:task.options.allowTracking},
+   decomposition:{nodes:{length:task.decomposition.nodes.length}},breaks:task.breaks,prefix,
+   dp,live:task.live,k:task.k,j:task.j,steps:task.steps,slices:task.slices};
+ }
+ // A single flight avoids queueing background work ahead of a foreground
+ // window. If unavailable, busy, cancelled, or timed out, retain the exact
+ // original frontier and resume locally. No worker result touches the DOM.
+ // Avoid cloning an almost-complete frontier for a cheap tail. The
+ // estimate is deliberately conservative, not a time bound: actual work
+ // still runs with the caller's existing cooperative deadline. A decision
+ // is recomputed on the next slice, so an unexpectedly costly tail can
+ // still be offloaded. No change to numerical traversal or pruning.
+ function preferLocalSolverTail(task){
+  const remaining=task.breaks.length-task.k;
+  if(remaining>128||remaining<32||remaining*4>task.breaks.length)return false;
+  const observed=Math.max(4,Math.ceil(task.steps/Math.max(1,task.k-1)));
+  return remaining*observed<=2048;
+ }
+ function solvePendingInWorker(doc,signal){
+  const state=cacheByDoc.get(doc),job=state?.refinement,pending=job?.pendingOptimization,task=pending?.task;
+  if(state?.invalid||pending?.kind!=='solver'||!task||task.workerAttempted||task.tokens.length<160||task.breaks.length-task.k<32||signal?.aborted||solverFlight||preferLocalSolverTail(task))return null;
+  task.workerAttempted=true;
+  const w=getSolverWorker();if(!w)return null;
+  clearTimeout(solverIdle);solverIdle=0;
+  const id=++solverSerial;
+  let snapshot;
+  try{snapshot=solverSnapshot(task);}catch{solverIdle=setTimeout(()=>closeSolverWorker(),15000);return null;}
+  return new Promise(resolve=>{
+   let timeout=0;
+   const abort=()=>closeSolverWorker();
+   const finish=plan=>{
+    clearTimeout(timeout);signal?.removeEventListener('abort',abort);
+    if(solverFlight?.id===id)solverFlight=null;
+    if(solverWorker)solverIdle=setTimeout(()=>closeSolverWorker(),15000);
+    const current=cacheByDoc.get(doc)===state&&!state.invalid&&state.refinement===job&&job.pendingOptimization===pending&&!signal?.aborted;
+    if(current&&plan&&typeof plan==='object')task.workerPath=plan;
+    resolve(current&&!!task.workerPath);
+   };
+   solverFlight={id,finish,job};signal?.addEventListener('abort',abort,{once:true});
+   timeout=setTimeout(()=>closeSolverWorker(true),2500);
+   try{w.postMessage({id,task:snapshot});}catch(e){closeSolverWorker(true);}
+  });
  }
  function optimize(tokens,width,firstIndent=0,options={}){
   const task=beginOptimization(tokens,width,firstIndent,options);
@@ -826,7 +1248,7 @@
     (style.clip&&style.clip!=='auto')||
     /\b(?:paint|content|strict)\b/u.test(style.contain||'');
   }
- function selectEligible(p,win){
+ function selectEligible(p,win,text=p.textContent||''){
   const tag=p.localName;
   const isProseBlock=tag==='p'||tag==='li'||tag==='dd'||tag==='blockquote'||tag==='figcaption';
   if(!isProseBlock)return false;
@@ -837,7 +1259,6 @@
   // Reject short/oversized/unsupported-script blocks *before* querying any
   // computed styles or walking inline markup. Headings, short list items,
   // SICP code labels and note fragments often account for half the chapter.
-  const text=p.textContent||'';
   const minimum=tag==='p'?50:tag==='li'?65:75;
   if(text.length<minimum||text.length>MAX_PARAGRAPH||/[\u2028\u2029]/u.test(text)||
      /\p{Script=Arabic}|\p{Script=Hebrew}|[\u202a-\u202e\u2066-\u2069]/u.test(text))return false;
@@ -849,10 +1270,14 @@
   // marker and nested list semantics remain entirely browser-controlled.
   if(!textOnly && tag!=='p' && p.querySelector('p,li,dd,blockquote,figcaption,ol,ul,dl,div,section'))return false;
   if(p.childElementCount>45)return false;
+  // These live CSSOM objects are only used by the immediately following
+  // synchronous preparation call, never put in a document cache or idle job.
+  const inlineStyles=textOnly?null:new Map();
   for(const el of textOnly?[]:p.querySelectorAll('*')){
    if(el.closest('math') || (el.matches('sup,sub')&&el.closest('a[data-folio-note-ref]')))continue;
    if(!el.matches('a,em,i,strong,b,small,span,cite,abbr,dfn,q,u,s,mark,time,font,var,code,kbd,samp'))return false;
    const inlineStyle=win.getComputedStyle(el);
+   inlineStyles.set(el,inlineStyle);
    if(clipsPaint(inlineStyle))return false;
    if(el.matches('code,kbd,samp') && (el.querySelector('math,svg,img,br') || inlineStyle.display!=='inline'))return false;
   }
@@ -875,34 +1300,35 @@
   if(cs.textTransform!=='none'||cs.textOverflow!=='clip'||cs.letterSpacing!=='normal'&&Math.abs(parseFloat(cs.letterSpacing)||0)>1)return false;
   const indent=parseFloat(cs.textIndent)||0;
   if(indent < -.1 || indent>Math.min(80,(parseFloat(cs.width)||550)*.22))return false;
-  return true;
+  return {cs,inlineStyles};
  }
  function eligibleWithCache(p,win,key,available){
   // Avoid repeating structural querySelectorAll and descendant style checks
   // on pure column-width changes. This cache contains *no measured geometry*.
-  const original=eligibilityCache.get(p);
+  const eligibilityCache=paragraphCachesForNode(p,p.ownerDocument).eligible;
+  const original=eligibilityCache.get(p),text=p.textContent;
   if(original?.key===key && original.first===p.firstChild &&
-     original.elements===p.childElementCount && original.text===p.textContent &&
+     original.elements===p.childElementCount && original.text===text &&
      !p.hasAttribute('data-folio-kp'))return original.yes;
-  const yes=selectEligible(p,win);
+  const fresh=selectEligible(p,win,text||''),yes=!!fresh,cs=fresh?.cs;
   let measure=null;
   if(yes){
-   const cs=win.getComputedStyle(p);
    const cssWidth=parseFloat(cs.width)||available;
    measure={widthOffset:Math.max(0,available-cssWidth),padding:(parseFloat(cs.paddingInlineStart)||0)+(parseFloat(cs.paddingInlineEnd)||0),
     border:(parseFloat(cs.borderInlineStartWidth)||0)+(parseFloat(cs.borderInlineEndWidth)||0),
     indent:parseFloat(cs.textIndent)||0,autoSpace:cs.textAutospace==='normal'};
   }
-  eligibilityCache.set(p,{key,yes,measure,first:p.firstChild,elements:p.childElementCount,text:p.textContent});
-  return yes;
+  eligibilityCache.set(p,{key,yes,measure,first:p.firstChild,elements:p.childElementCount,text});
+  // A cache hit returns a boolean. Only a fresh check can supply CSSOM.
+  return fresh||false;
  }
- function getRuns(p,win){
+ function getRuns(p,win,fresh=null){
   // Plain-text paragraphs dominate novels. Avoid walking a DOM subtree or
   // querying each text node's parent style when there is only one text run.
   if(p.childNodes.length===1 && p.firstChild.nodeType===3){
    const node=p.firstChild,text=node.nodeValue;
    if(!text)return {text:'',runs:[]};
-   const cs=win.getComputedStyle(p);
+   const cs=fresh?.cs||win.getComputedStyle(p);
    return {text,runs:[{node,type:'text',start:0,end:text.length,
     font:`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`,
     fontSize:parseFloat(cs.fontSize)||20,
@@ -914,15 +1340,21 @@
   const styleMemo=new WeakMap();
   const append=(node,type)=>{
    const target=(type==='math'||type==='note'||type==='code')?node:node.parentElement;
-   let style=styleMemo.get(target);
-   if(!style){style=win.getComputedStyle(target);styleMemo.set(target,style);}
-   const font=`${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
    const content=type==='math'?ATOM:type==='note'?NOTE_ATOM:type==='code'?CODE_ATOM:node.nodeValue;
    if(!content)return;
+   let style=styleMemo.get(target);
+   if(!style){
+    const cs=(target===p?fresh?.cs:fresh?.inlineStyles?.get(target))||win.getComputedStyle(target);
+    // Sibling runs share these scalar values within this read-only walk.
+    style={font:`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`,
+     fontSize:parseFloat(cs.fontSize)||20,letterSpacing:parseFloat(cs.letterSpacing)||0,
+     wordSpacing:parseFloat(cs.wordSpacing)||0,kerning:cs.fontKerning||'auto',display:cs.display};
+    styleMemo.set(target,style);
+   }
    const start=all.length;all+=content;
-   runs.push({node,type,start,end:all.length,font,fontSize:parseFloat(style.fontSize)||20,
-    letterSpacing:parseFloat(style.letterSpacing)||0,wordSpacing:parseFloat(style.wordSpacing)||0,
-    kerning:style.fontKerning||'auto',display:style.display,width:(type==='math'||type==='note'||type==='code')?node.getBoundingClientRect().width:0});
+   runs.push({node,type,start,end:all.length,font:style.font,fontSize:style.fontSize,
+    letterSpacing:style.letterSpacing,wordSpacing:style.wordSpacing,
+    kerning:style.kerning,display:style.display,width:(type==='math'||type==='note'||type==='code')?node.getBoundingClientRect().width:0});
   };
   const visit=(element)=>{
    for(const child of element.childNodes){
@@ -940,9 +1372,9 @@
  }
  function makeMeasurer(doc,runs){
   let metricsCache=metricsCacheByDoc.get(doc);
-  if(!metricsCache){metricsCache=new Map();metricsCacheByDoc.set(doc,metricsCache);}
+  if(!metricsCache){metricsCache=new MetricCache(METRIC_WIDTH_ENTRIES,METRIC_WIDTH_BYTES,96);metricsCacheByDoc.set(doc,metricsCache);}
   let inkMetricsCache=inkMetricsCacheByDoc.get(doc);
-  if(!inkMetricsCache){inkMetricsCache=new Map();inkMetricsCacheByDoc.set(doc,inkMetricsCache);}
+  if(!inkMetricsCache){inkMetricsCache=new MetricCache(METRIC_INK_ENTRIES,METRIC_INK_BYTES,160);inkMetricsCacheByDoc.set(doc,inkMetricsCache);}
   let ctx=measureContexts.get(doc);
   if(!ctx){
    // OffscreenCanvas does not insert even a detached element into the DOM.
@@ -956,14 +1388,41 @@
   // have used this document's Canvas context. Force font/kerning rebind on
   // each slice, even if this measurer remembers the previous run's font.
   const reset=()=>{lastFont='';lastKerning='';};
+  // Share raw Canvas metrics within the current document only. Seed ink
+  // for Chinese punctuation that the optical path is likely to request.
+  // A run's style is fixed for this measurement session. Reuse its exact
+  // cache-key prefix across tokens and cooperative slices, without sharing
+  // metric values across documents or changing the existing key format.
+  const prefixes=new Map();
+  const prefixesFor=run=>{let entry=prefixes.get(run);if(!entry){
+   const ink=run.font+'|'+run.kerning+'|'+run.letterSpacing+'|';
+   entry={ink,width:ink+run.wordSpacing+'|'};prefixes.set(run,entry);
+  }return entry;};
+  const single=runs.length===1?prefixesFor(runs[0]):null;
+  const inkKeyFor=(run,letter)=>(single||prefixesFor(run)).ink+letter;
+  const rememberInk=(key,m,run)=>{
+   if(!Number.isFinite(m.actualBoundingBoxRight)||!Number.isFinite(m.actualBoundingBoxLeft))return null;
+   const advance=m.width;
+   const ink={advance,left:Math.max(0,Math.min(advance,-m.actualBoundingBoxLeft)),
+    right:Math.max(0,Math.min(advance,advance-m.actualBoundingBoxRight)),fontSize:run.fontSize||20};
+   inkMetricsCache.set(key,ink);return ink;
+  };
   const measure=(t,run)=>{
-   const key=`${run.font}|${run.kerning}|${run.letterSpacing}|${run.wordSpacing}|${t}`;
+   const key=(single||prefixesFor(run)).width+t;
    const cached=metricsCache.get(key);if(cached!==undefined)return cached;
-   if(lastFont!==run.font){ctx.font=run.font;lastFont=run.font;}
-   if(lastKerning!==run.kerning){try{ctx.fontKerning=run.kerning}catch{}lastKerning=run.kerning;}
-   const result=Math.max(0,ctx.measureText(t).width + (run.letterSpacing?run.letterSpacing*Math.max(0,glyphLength(t)-1):0)
+   // Single BMP glyphs have no internal shaping/spacing boundaries.
+   const inkKey=run.type==='text'&&t.length===1?inkKeyFor(run,t):null;
+   const priorInk=inkKey?inkMetricsCache.get(inkKey):null;
+   let raw;
+   if(priorInk)raw=priorInk.advance;
+   else{
+    if(lastFont!==run.font){ctx.font=run.font;lastFont=run.font;}
+    if(lastKerning!==run.kerning){try{ctx.fontKerning=run.kerning}catch{}lastKerning=run.kerning;}
+    const m=ctx.measureText(t);raw=m.width;
+    if(inkKey&&isZhPunctuation(t))rememberInk(inkKey,m,run);
+   }
+   const result=Math.max(0,raw + (run.letterSpacing?run.letterSpacing*Math.max(0,glyphLength(t)-1):0)
     +(run.wordSpacing && t.includes(' ')?run.wordSpacing*(t.match(/ /g)||[]).length:0));
-   if(metricsCache.size>20000){let count=0;for(const k of metricsCache.keys()){metricsCache.delete(k);if(++count>=4500)break;}}
    metricsCache.set(key,result);return result;
   };
   let cursor=0;
@@ -981,37 +1440,22 @@
   get.reset=reset;
   get.ink=(offset,letter)=>{
    let lo=0,hi=runs.length;
-   while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
+   if(hi>1)while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
    const run=runs[Math.min(lo,runs.length-1)];
    if(run?.type!=='text')return null;
-   const inkKey=run.font+'|'+run.kerning+'|'+run.letterSpacing+'|'+letter;
+   const inkKey=inkKeyFor(run,letter);
    if(inkMetricsCache.has(inkKey))return inkMetricsCache.get(inkKey);
    if(lastFont!==run.font){ctx.font=run.font;lastFont=run.font;}
    if(lastKerning!==run.kerning){try{ctx.fontKerning=run.kerning}catch{}lastKerning=run.kerning;}
-   const m=ctx.measureText(letter);
-   if(!Number.isFinite(m.actualBoundingBoxRight)||!Number.isFinite(m.actualBoundingBoxLeft))return null;
-   // Canvas TextMetrics.actualBoundingBoxLeft is a *signed distance* from
-   // the alignment point to the ink's left edge, not the glyph's leading
-   // whitespace. A negative value (common for “ and 《) means the ink begins
-   // to the RIGHT of the origin. Previously treating positive values as the
-   // leading bearing silently disabled correct opening-quote alignment.
-   // Reuse the width already returned by this Canvas call; punctuation is
-   // a single grapheme, so letter/word spacing does not change its advance.
-   const advance=m.width;
-   const ink={advance,
-    left:Math.max(0,Math.min(advance,-m.actualBoundingBoxLeft)),
-    right:Math.max(0,Math.min(advance,advance-m.actualBoundingBoxRight)),
-    fontSize:run.fontSize||20};
-   if(inkMetricsCache.size>4096)inkMetricsCache.clear();
-   inkMetricsCache.set(inkKey,ink);
-   return ink;
+   // Preserve the signed left bound and original finite-metrics guard.
+   return rememberInk(inkKey,ctx.measureText(letter),run);
   };
   get.glyph=(offset,letter)=>{
    // Thousands of hyphenation and punctuation measurements may occur in
    // heavily marked-up books. Resolve the styled run in O(log n), with no
    // repeated linear scan of all emphasized/linked fragments.
    let lo=0,hi=runs.length;
-   while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
+   if(hi>1)while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
    return measure(letter,runs[Math.min(lo,runs.length-1)]);
   };
   return get;
@@ -1028,6 +1472,12 @@
    !/^(?:ja|ko)(?:[-_]|$)/i.test(language) &&
    (/^zh(?:[-_]|$)/i.test(language)||/\p{Script=Han}/u.test(text));
   let activeFontRun=0;
+  if(startToken>0&&startToken<tokens.length){
+   let lo=0,hi=runs.length-1;
+   const start=tokens[startToken].start;
+   while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=start)lo=mid+1;else hi=mid;}
+   activeFontRun=lo;
+  }
   // Each token's Canvas/ink geometry depends only on its run and immediate
   // neighbour, so measuring [startToken,endToken) is identical to the full
   // pass. This lets idle refinement yield *before* the DP stage as well.
@@ -1130,8 +1580,7 @@
        (/^[A-Za-z0-9]$/u.test(last(t.text)) && HAN.test(first(next.text))))){
     t.afterAuto=(runs[activeFontRun]?.fontSize||fontSize)*.125;
    }
-   const opp=breakAfter(t,next);
-   if(opp?.kind==='ideographic' && isIdeographToken(t) && isIdeographToken(next)){
+   if(isIdeographToken(t) && isIdeographToken(next) && breakAfter(t,next)?.kind==='ideographic'){
     // Full-width CJK glyphs have no natural inter-ideograph glue. Only add
     // bounded *positive* spacing between true ideographs. Never distribute
     // the extra gap before punctuation or across Latin characters.
@@ -1146,7 +1595,7 @@
  // Measure at most a small contiguous token batch before checking time. The
  // same populateWidths() function is used by both the normal and the sliced
  // paths; punctuation optical geometry and original source stay identical.
- function advanceMeasurement(task,budgetMs=6){
+ function advanceMeasurement(task,budgetMs=6,deadlineMs=null){
   // Build the measuring closure once per paragraph rather than once for each
   // 32-token idle batch. The closure keeps run boundaries and per-document
   // glyph maps; all source-dependent geometry remains exactly measured.
@@ -1159,7 +1608,7 @@
       (/^zh(?:[-_]|$)/i.test(task.language)||/\p{Script=Han}/u.test(task.text))};
   }
   const clock=typeof performance!=='undefined'&&performance.now?()=>performance.now():()=>Date.now();
-  const deadline=clock()+Math.max(.5,Number(budgetMs)||6);
+  const deadline=Number.isFinite(deadlineMs)?deadlineMs:clock()+Math.max(.5,Number(budgetMs)||6);
   const {tokens,text,runs,doc,autoSpace,language}=task;
   let blocks=0;
   while(task.cursor<tokens.length){
@@ -1182,10 +1631,23 @@
  // for each text run instead, joining adjacent runs with common ancestors.
  function cloneInlineRange(doc,p,runs,start,end,gaps=[]){
   const fragment=doc.createDocumentFragment();
+  // Plain, directly owned text needs neither ancestor reconstruction nor
+  // a gap walker. Keep the same text-node boundaries as the general path.
+  if(!gaps.length&&runs.length===1){
+   const run=runs[0];
+   if(run.type==='text'&&run.node.parentElement===p){
+    const from=Math.max(start,run.start)-run.start;
+    const to=Math.min(end,run.end)-run.start;
+    if(to>from)fragment.appendChild(doc.createTextNode(run.node.nodeValue.slice(from,to)));
+    return fragment;
+   }
+  }
   let originalStack=[],copyStack=[],gapIndex=0;
   const appendGap=(pos)=>{
-   if(pos<=start||pos>=end)return;
    const gap=gaps[gapIndex];if(!gap||gap.pos!==pos)return;
+   // Ignore out-of-line records but always consume the matching entry.
+   // Otherwise an unexpected boundary gap stalls the caller's while loop.
+   if(pos<=start||pos>=end){gapIndex++;return;}
    // Native inline box: geometry is exact, no visible or textual Unicode
    // space is introduced. Selection, textContent and dict lookup survive.
    const spacer=doc.createElement('span');
@@ -1206,19 +1668,29 @@
    const from=Math.max(start,run.start)-run.start;
    const to=Math.min(end,run.end)-run.start;
    if(to<=from)continue;
-   let parents=[],el=run.node.parentElement;
-   while(el && el!==p){parents.push(el);el=el.parentElement;}
-   if(el!==p)return null;
-   parents.reverse();
-   let same=0;
-   while(same<parents.length&&same<originalStack.length&&parents[same]===originalStack[same])same++;
-   originalStack.length=same;copyStack.length=same;
-   for(let i=same;i<parents.length;i++){
-    const cloned=parents[i].cloneNode(false);
-    (i?copyStack[i-1]:fragment).appendChild(cloned);
-    originalStack.push(parents[i]);copyStack.push(cloned);
+   let el=run.node.parentElement,target=fragment;
+   if(el===p){
+    // Direct paragraph children have no ancestor chain to allocate or reverse.
+    // Clear the previous inline branch so a later nested run starts afresh.
+    originalStack.length=0;copyStack.length=0;
+   }else if(originalStack.length && originalStack.at(-1)===el){
+    // Consecutive runs in the same inline branch already have a clone.
+    target=copyStack.at(-1);
+   }else{
+    const parents=[];
+    while(el && el!==p){parents.push(el);el=el.parentElement;}
+    if(el!==p)return null;
+    parents.reverse();
+    let same=0;
+    while(same<parents.length&&same<originalStack.length&&parents[same]===originalStack[same])same++;
+    originalStack.length=same;copyStack.length=same;
+    for(let i=same;i<parents.length;i++){
+     const cloned=parents[i].cloneNode(false);
+     (i?copyStack[i-1]:fragment).appendChild(cloned);
+     originalStack.push(parents[i]);copyStack.push(cloned);
+    }
+    target=copyStack.at(-1)||fragment;
    }
-   const target=copyStack.at(-1)||fragment;
    if(run.type==='math'||run.type==='note'||run.type==='code'){
     target.appendChild(run.node.cloneNode(true));
     continue;
@@ -1239,10 +1711,12 @@
     if(gaps[gapIndex].kind!=='punct' && local>at && local<to && local>=1 &&
        IDEOGRAPH.test(source[local-1]) && IDEOGRAPH.test(source[local])){
      let boundary=local, idx=gapIndex;
+     // The initial pair is already verified; each consecutive pair shares
+     // the verified right glyph of its predecessor as its left glyph.
      while(idx<gaps.length && boundary<to &&
        gaps[idx].pos===run.start+boundary &&
        Math.abs(gaps[idx].width-width)<.002 &&
-       IDEOGRAPH.test(source[boundary-1]) && IDEOGRAPH.test(source[boundary])){
+       (boundary===local||IDEOGRAPH.test(source[boundary]))){
       count++;boundary++;idx++;
      }
      if(count>=3 && Math.abs(run.letterSpacing||0)<.001){
@@ -1293,27 +1767,152 @@
   // UTF-16 unit backward (or into a surrogate pair) after a quality toggle.
   return tail?{doc:p.ownerDocument,node:tail,offset:tail.length}:null;
  }
- function restore(doc,anchor){
+ // Atomic quality is a transaction: source text alone is insufficient to
+ // certify prepared fragments if a styled run or ancestor has changed.
+ // Observe only while the detached atomic job is active. Page translation
+ // is the sole permitted body style change; all other source changes abort.
+ // DOM observers do not see insertRule/deleteRule, CSSStyleRule.style,
+ // adoptedStyleSheets or FontFaceSet mutations. Certify the observable CSSOM
+ // and face set on each synchronous slice, then again before committing.
+ // Exact strings and identities avoid collisions. Unreadable/oversized CSS
+ // is not a proof of equality: keep the original native layout in that case.
+ // Capture once, then compare the same exact record stream in place. A
+ // matching prefix already obeys the capture's size bound. Never allocate
+ // another snapshot or read the remaining CSS/fonts after a mismatch.
+ const ATOMIC_FACE_FIELDS=['family','style','weight','stretch','unicodeRange','variant','featureSettings','variationSettings','display','ascentOverride','descentOverride','lineGapOverride','sizeAdjust','status'];
+ function atomicEnvironment(doc,expected=null){
+  try{
+   const records=expected?null:[],seen=new Set();let ruleCount=0,sheetCount=0,chars=0,cursor=0;
+   const put=expected?(value)=>{
+    if(cursor>=expected.length||value!==expected[cursor++])throw Error('CSS environment changed');
+   }:(value)=>{if(typeof value==='string'){chars+=value.length;if(chars>1048576)throw Error('CSS environment too large');}records.push(value);};
+   const visit=(sheet,depth=0)=>{
+    if(!sheet||depth>8||seen.has(sheet))throw Error('unknown CSS import graph');
+    seen.add(sheet);if(++sheetCount>64)throw Error('too many stylesheets');
+    put(sheet);put(!!sheet.disabled);put(sheet.media?.mediaText||'');
+    const rules=sheet.cssRules;put(rules.length);
+    for(const rule of rules){
+     if(++ruleCount>2048)throw Error('too many CSS rules');
+     put(rule.cssText);
+     if(rule.type===3){put(rule.styleSheet);visit(rule.styleSheet,depth+1);}
+    }
+    seen.delete(sheet);
+   };
+   const sheets=doc.styleSheets,adopted=doc.adoptedStyleSheets;
+   put(sheets.length);for(const sheet of sheets)visit(sheet);
+   put(adopted?.length||0);if(adopted)for(const sheet of adopted)visit(sheet);
+   const fonts=doc.fonts;put(fonts);put(fonts?.status||'');
+   if(fonts){put(fonts.size);if(fonts.size>256)throw Error('too many font faces');
+    for(const face of fonts){put(face);for(const key of ATOMIC_FACE_FIELDS)put(face[key]);}
+   }
+   return expected?cursor===expected.length:records;
+  }catch{return null;}
+ }
+ function closeAtomicGuard(job){
+  if(!job)return;
+  // Invalidation, restoration and detached document release must not leave
+  // an abandoned numerical job occupying the one global worker flight.
+  if(solverFlight?.job===job)closeSolverWorker();
+  job.sourceObserver?.disconnect();job.sourceObserver=null;
+  if(job.fontObserver){for(const name of ['loading','loadingdone','loadingerror'])job.fontSet?.removeEventListener(name,job.fontObserver);}
+  job.fontObserver=null;job.fontSet=null;job.environment=null;
+ }
+ function startAtomicGuard(doc,job){
+  const Observer=doc.defaultView?.MutationObserver;
+  if(!Observer){job.sourceChanged=true;return;}
+  const scratch=doc.createElement('div').style;
+  const withoutTranslation=value=>{
+   scratch.cssText=value||'';
+   const transform=scratch.getPropertyValue('transform');
+   // Only the reader's horizontal page translation is geometry-neutral.
+   if(scratch.getPropertyPriority('transform') || (transform &&
+      !/^translate3d\(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?px,\s*0px,\s*0px\)$/i.test(transform)))return null;
+   scratch.removeProperty('transform');return scratch.cssText;
+  };
+  const inspect=records=>{
+   let after;
+   if(records.some(r=>{
+    if(r.type!=='attributes'||r.target!==doc.body||r.attributeName!=='style')return true;
+    const before=withoutTranslation(r.oldValue);
+    if(after===undefined)after=withoutTranslation(doc.body.getAttribute('style'));
+    return before===null||after===null||before!==after;
+   }))job.sourceChanged=true;
+  };
+  job.environment=atomicEnvironment(doc);
+  if(!job.environment){job.sourceChanged=true;return;}
+  job.fontSet=doc.fonts;
+  job.fontObserver=()=>{job.sourceChanged=true;};
+  for(const name of ['loading','loadingdone','loadingerror'])job.fontSet?.addEventListener(name,job.fontObserver);
+  job.sourceInspect=inspect;
+  job.sourceObserver=new Observer(inspect);
+  job.sourceObserver.observe(doc.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeOldValue:true});
+  if(doc.head)job.sourceObserver.observe(doc.head,{subtree:true,childList:true,characterData:true,attributes:true});
+  job.sourceObserver.observe(doc.documentElement,{attributes:true,childList:true});
+ }
+ function atomicSourceValid(doc,state,job){
+  if(!job.atomic)return true;
+  job.sourceInspect?.(job.sourceObserver?.takeRecords()||[]);
+  if(!job.sourceChanged){
+   if(job.environment&&atomicEnvironment(doc,job.environment)===true)return true;
+   job.sourceChanged=true;
+  }
+  // The live DOM has not been changed by this transaction. Drop its entire
+  // detached result and cached measurements, not merely the changed block.
+  invalidate(doc);
+  if(state.stats){state.stats.progressiveRemaining=0;state.stats.progressivePrepared=0;state.stats.atomicSourceChanged=true;}
+  return false;
+ }
+ function restore(doc,anchor,discard=null){
   const state=cacheByDoc.get(doc);
-  if(!state||!state.entries.size)return anchor;
+  // An empty entries map is not proof that the engine is idle: the
+  // initial budget may have deferred every paragraph before a commit.
+  // Disabling quality layout must discard that unfinished job as well.
+  if(!state)return anchor;
   let memory=null;
   for(const [p,record] of state.entries){
+   // Only the private measurement caller supplies an explicit set of source
+   // blocks which will never be displayed again. Do not reconstruct their
+   // original DOM merely to remove it. Retained blocks use ordinary restore.
+   if(discard?.has(p)){p.remove();continue;}
    if(anchor?.node && p.contains(anchor.node))memory=anchorInfo(anchor,p);
    p.replaceChildren(...record.original.childNodes);
    p.removeAttribute('data-folio-kp');
    p.style.removeProperty('--folio-kp-indent');
   }
-  state.entries.clear();state.deferredPending=[];state.refinement=null;state.key='';state.invalid=true;
+  closeAtomicGuard(state.refinement);state.entries.clear();state.deferredPending=[];state.refinement=null;state.key='';state.invalid=true;if(state.stats)state.stats.progressiveReady=false;
   return memory?restoreAnchor(memory)||anchor:anchor;
  }
- function prepareMeasuredParagraph(p,doc,preparationKey,autoSpace,sourceRoot=null,cooperative=null){
+ // The measurement window owns the discarded nodes and its immutable source
+ // can reconstruct them on a failed overlap. No anchor or display DOM is used.
+ // Called only after restoring the original source nodes and verifying the
+ // complete nested chapter's structural/style witness. Never retain cached
+ // paragraph geometry: eligibility is recomputed against the full layout.
+ function retainRestoredMeasurements(doc,paragraphs){
+  const state=cacheByDoc.get(doc),caches=paragraphCachesByDoc.get(doc);
+  if(!state||!state.invalid||state.entries.size||state.deferredPending?.length||!Array.isArray(paragraphs)||
+     paragraphs.some(p=>p?.ownerDocument!==doc||!doc.body.contains(p)))return null;
+  if(!caches)return 0;
+  caches.eligible=new WeakMap();let retained=0;
+  for(const p of paragraphs){
+   const m=caches.measured.get(p);if(!m)continue;
+   if(m.key===state.preparationKey&&m.sourceText===p.textContent&&m.runs.every(r=>p.contains(r.node)))retained++;
+   else caches.measured.delete(p);
+  }
+  return retained;
+ }
+ function restoreMeasurementOverlap(doc,discard){
+  if(!Array.isArray(discard)||discard.some(p=>p?.ownerDocument!==doc))throw Error('invalid measurement discard');
+  restore(doc,null,new Set(discard));
+ }
+ function prepareMeasuredParagraph(p,doc,preparationKey,autoSpace,sourceRoot=null,cooperative=null,liveText=p.textContent,fresh=null){
+  const measuredParagraphCache=paragraphCachesForNode(p,doc).measured;
   const old=measuredParagraphCache.get(p);
   // The original text nodes are reattached by restore(). A missing first
   // original node means an external EPUB mutation invalidated this entry.
   // On width-only reflow original source nodes remain in a detached element.
   const sourceStable=!!sourceRoot && old?.runs?.length && sourceRoot.contains(old.runs[0].node);
   if(old && old.key===preparationKey && old.autoSpace===autoSpace &&
-      (sourceStable || (old.sourceText===p.textContent &&
+      (sourceStable || (old.sourceText===liveText &&
        (!old.runs.length || p.contains(old.runs[0].node))))){
    return {...old,cached:true};
   }
@@ -1323,13 +1922,13 @@
   // Also check paragraph identity and preparation key here so a stale
   // continuation cannot be resumed after a different font/run is selected.
   const resumed=awaiting?.paragraph===p && awaiting.preparationKey===preparationKey &&
-   awaiting.autoSpace===autoSpace && awaiting.sourceText===p.textContent ? awaiting:null;
+   awaiting.autoSpace===autoSpace && awaiting.sourceText===liveText ? awaiting:null;
   if(resumed){
-   const progress=advanceMeasurement(resumed,cooperative.budgetMs);
+   const progress=advanceMeasurement(resumed,cooperative.budgetMs,cooperative.deadlineMs);
    if(!progress.finished)return {preparationPending:true,
     continuation:{kind:'measurement',task:resumed}};
    if(progress.failed)return null;
-   const geometry={decomposition:nodesFor(resumed.tokens),prefix:summarize(resumed.tokens)};
+   const geometry={decomposition:solverDecomposition(resumed.tokens),prefix:summarize(resumed.tokens)};
    const prepared={key:preparationKey,autoSpace,text:resumed.text,runs:resumed.runs,
     tokens:resumed.tokens,geometry,signature:resumed.signature,sourceText:resumed.sourceText};
    measuredParagraphCache.set(p,prepared);
@@ -1339,12 +1938,11 @@
    }
    return {...prepared,cached:false,templateReused:false};
   }
-  const {text,runs}=getRuns(p,doc.defaultView);
+  const {text,runs}=getRuns(p,doc.defaultView,fresh);
   if(!runs.length || !text.trim())return null;
   const language=(p.closest('[lang]')?.getAttribute('lang')||
    doc.documentElement.getAttribute('lang')||doc.documentElement.getAttribute('xml:lang')||'').trim();
-  const englishPatterns=!language || /^(en|zh|ja|ko)(?:[-_]|$)/i.test(language);
-  const hyphenator=englishPatterns && typeof window!=='undefined'?window.FolioHyphenation:null;
+  const hyphenator=paragraphHyphenator(language);
   // Every measured width depends on the exact styled-run sequence, its
   // kerning, and atomic MathML/code/noteref dimensions. Key *all* of them.
   // A chapter-specific document cache is essential because EPUBs may embed
@@ -1361,10 +1959,9 @@
   if(templateKey){
    const template=templates.get(templateKey);
    if(template){
-    // Refresh insertion order to make the bounded cache genuinely LRU.
-    templates.delete(templateKey);templates.set(templateKey,template);
+    // BoundedReusableCache.get already refreshes the LRU order.
     const prepared={key:preparationKey,autoSpace,text,runs,tokens:template.tokens,
-     geometry:template.geometry,signature,sourceText:p.textContent};
+     geometry:template.geometry,signature,sourceText:liveText};
     measuredParagraphCache.set(p,prepared);
     return {...prepared,cached:true,templateReused:true};
    }
@@ -1377,15 +1974,15 @@
   // adding background scheduling overhead.
   if(cooperative && tokens.length>=160){
    const task={kind:'measurement',paragraph:p,preparationKey,autoSpace,
-    doc,text,sourceText:p.textContent,runs,tokens,language,signature,templates,templateKey,
+    doc,text,sourceText:liveText,runs,tokens,language,signature,templates,templateKey,
     cursor:0,slices:0};
-   const progress=advanceMeasurement(task,cooperative.budgetMs);
+   const progress=advanceMeasurement(task,cooperative.budgetMs,cooperative.deadlineMs);
    if(!progress.finished)return {preparationPending:true,
     continuation:{kind:'measurement',task}};
    if(progress.failed)return null;
   }else if(!populateWidths(tokens,text,runs,doc,autoSpace,language))return null;
-  const geometry={decomposition:nodesFor(tokens),prefix:summarize(tokens)};
-  const prepared={key:preparationKey,autoSpace,text,runs,tokens,geometry,signature,sourceText:p.textContent};
+  const geometry={decomposition:solverDecomposition(tokens),prefix:summarize(tokens)};
+  const prepared={key:preparationKey,autoSpace,text,runs,tokens,geometry,signature,sourceText:liveText};
   measuredParagraphCache.set(p,prepared);
   if(templateKey){
    templates.set(templateKey,{tokens,geometry});
@@ -1396,12 +1993,13 @@
   // The cloned text may be nested in <em>, <span> or a footnote-free link.
   // Descend into the final text node without touching original source nodes.
   const walker=doc.createTreeWalker(line,4); // NodeFilter.SHOW_TEXT
-  let node,tail=null,at=-1;
-  while((node=walker.nextNode())){
-   // The source can include line-breaking spaces after punctuation. They
-   // collapse visually but must remain in the original text and in links.
+  let tail=null,at=-1;
+  // Start at the final visible text node and stop at the first non-space
+  // suffix. Trailing whitespace nodes remain untouched. The original
+  // forward walk visited every text node even when only the tail mattered.
+  for(let node=walker.lastChild();node;node=walker.previousNode()){
    const match=/\S(?=\s*$)/u.exec(node.nodeValue||'');
-   if(match){tail=node;at=match.index;}
+   if(match){tail=node;at=match.index;break;}
   }
   if(!tail || tail.nodeValue.slice(at,at+ch.length)!==ch)return false;
   // Split *after* the punctuation first to leave trailing whitespace intact.
@@ -1442,8 +2040,8 @@
   }
   return false;
  }
- function fitParagraph(p,available,doc,preparationKey,previous=null,cooperative=null){
-  const win=doc.defaultView,style=eligibilityCache.get(p)?.measure;
+ function fitParagraph(p,available,doc,preparationKey,previous=null,cooperative=null,initialPass=false,fresh=null){
+  const win=doc.defaultView,style=paragraphCachesForNode(p,doc).eligible.get(p)?.measure;
   // The reader spread and a publisher's inner text container do NOT always
   // scale together. SICP, for instance, retains a ~626px inner text box when
   // the spread grows from 848px to 860px. Reusing (spread - text) as a fixed
@@ -1452,11 +2050,14 @@
   // candidate blocks *before* any writes, never in the dynamic program.
   // clientWidth is the inline content+padding width, independent of a
   // multi-column element's potentially fragmented bounding rectangle.
-  const physicalWidth=p.clientWidth || parseFloat(win.getComputedStyle(p).width)||available;
+  const physicalWidth=p.clientWidth || parseFloat((fresh?.cs||win.getComputedStyle(p)).width)||available;
   const width=style?Math.min(available,physicalWidth)-style.padding:Math.min(available,physicalWidth);
   if(!Number.isFinite(width)||width<170)return null;
   const indent=style?.indent||0;
-  const optimizeWidth=width-(HAN.test(previous?.sourceText||p.textContent)?.35:1.7);
+  // The source is not modified during synchronous measurement. Do not retain
+  // this snapshot across yields: each fit call reads the live text again.
+  let liveText;
+  const optimizeWidth=width-(HAN.test(previous?.sourceText||(liveText=p.textContent))?.35:1.7);
   // DOM-last optical tolerance. A previously validated line still fits if
   // its available measure grows by at most 0.35% (capped at 2px). Keep the same
   // precise justification rather than mutate dozens of line spans simply
@@ -1491,20 +2092,42 @@
     baselineFragments:null,cachedPreparation:true,restoredLayout:true,
     fitWidth:optimizeWidth,validatedSafe:true,validatedWidth:optimizeWidth};
   }
-  const prepared=prepareMeasuredParagraph(p,doc,preparationKey,style?.autoSpace||false,previous?.original||null,cooperative);
+  const prepared=prepareMeasuredParagraph(p,doc,preparationKey,style?.autoSpace||false,previous?.original||null,cooperative,liveText??p.textContent,fresh);
   if(prepared?.preparationPending)return {optimizationPending:true,
    continuation:prepared.continuation,measurementPending:true};
   if(!prepared)return null;
   const {text,runs,tokens:measuredTokens,geometry}=prepared;
-  const inlineMath=runs.filter(r=>r.type==='math'||r.type==='code');
-  if(inlineMath.some(r=>!Number.isFinite(r.width)||r.width<1||r.width>width*.88||r.display?.includes('block')))return null;
+  let hasInlineMath=false;
+  for(const r of runs){
+   if(r.type!=='math'&&r.type!=='code')continue;
+   hasInlineMath=true;
+   if(!Number.isFinite(r.width)||r.width<1||r.width>width*.88||r.display?.includes('block'))return null;
+  }
   const runSignature=prepared.signature;
   const alignment='justify'; // Opt-in quality mode requests fully justified prose.
-  const planKey=width.toFixed(2)+'|'+indent.toFixed(2)+'|'+alignment+'|'+(style?.autoSpace?'normal':'none')+'|'+runSignature+'|'+text;
+  // Scope the canonical plan to the actual preparation generation and
+  // exact solver inputs. A new font/style preparation can preserve its
+  // CSS family signature while changing glyph metrics or hyphenation.
+  // A cooperative solver already owns the exact measured token vector and
+  // canonical plan key. Keep checking live width and source preparation;
+  // reuse the key only if every input (including geometry identity) agrees.
+  const pending=cooperative?.pending;
+  const input=pending?.kind==='solver'?pending.input:null;
+  const autoSpace=!!style?.autoSpace;
+  const sameInput=!!(input&&input.preparationKey===preparationKey&&
+   input.width===width&&input.optimizeWidth===optimizeWidth&&input.indent===indent&&
+   input.autoSpace===autoSpace&&input.signature===runSignature&&input.text===text&&
+   input.tokens===measuredTokens&&input.geometry===geometry&&pending.task?.tokens===measuredTokens);
+  const planKey=sameInput?pending.key:JSON.stringify([preparationKey,optimizeWidth,indent,alignment,
+   autoSpace,runSignature,text]);
+  // The token width bound was already verified before this frontier began.
+  // Do not infer this from a key alone: new measurements require a new scan.
+  const solverInput=()=>sameInput?input:{preparationKey,width,optimizeWidth,indent,autoSpace,
+   signature:runSignature,text,tokens:measuredTokens,geometry};
   let planCache=planCachesByDoc.get(doc);
   if(!planCache){planCache=new BoundedPlanCache();planCachesByDoc.set(doc,planCache);}
   const solverOptions={align:alignment,fontSize:runs[0]?.fontSize||20,
-   allowTracking:!inlineMath.length,geometry};
+   allowTracking:!hasInlineMath,geometry};
   let stabilized=false;
   let choice=null;
   // Stable single-pixel reflow is solved algebraically from existing line
@@ -1517,14 +2140,42 @@
    choice=planCache.get(planKey);
    if(choice===undefined){
     const tokens=measuredTokens;
-    if(tokens.some(t=>t.kind!=='space'&&t.width>width*.94)){return null;}
+    // Do not serialize on ordinary local-cache hits or repeatedly probe
+    // the exchange on every cooperative slice of the same active solver.
+    const resumed=pending?.kind==='solver'&&pending.key===planKey&&pending.task?.tokens===tokens;
+    const saved=resumed?pending.witness:null;
+    const witness=resumed?(saved&&saved.scope===planExchangesByDoc.get(doc)&&
+     !saved.scope.closed&&doc.fonts?.status==='loaded'?saved:null):exchangeKey(doc,planKey,tokens,solverOptions);
+    choice=resumed?undefined:exchangeLookup(witness,tokens,optimizeWidth,indent,solverOptions);
+    if(choice!==undefined){planCache.set(planKey,choice);}
+    else{
+    if(!sameInput&&tokens.some(t=>t.kind!=='space'&&t.width>width*.94)){return null;}
     let plan;
     if(cooperative){
-     const previousTask=cooperative.pending?.key===planKey?cooperative.pending.task:null;
+     const previousTask=resumed?pending.task:null;
      const task=previousTask||beginOptimization(tokens,optimizeWidth,indent,solverOptions);
-     const response=advanceOptimization(task,cooperative.budgetMs??6);
+     // Recheck the returned canonical path against the original measured
+     // token vector. Invalid or unavailable worker results leave the frontier
+     // unchanged and take the ordinary cooperative path.
+     let response;
+     if(task?.workerPath){
+      const candidate=task.workerPath;delete task.workerPath;
+      const plan=materializeWorkerPath(candidate,{tokens,width:optimizeWidth,firstIndent:indent,options:solverOptions,
+       breaks:geometry.decomposition.breaks,prefix:geometry.prefix,decomposition:geometry.decomposition});
+      if(plan){task.workerAccepted=true;response={finished:true,plan};}
+     }
+     response=response||advanceOptimization(task,cooperative.budgetMs??6,cooperative.deadlineMs);
      if(!response.finished)return {optimizationPending:true,
-      continuation:{kind:'solver',key:planKey,task},chars:text.length};
+      continuation:{kind:'solver',key:planKey,task,witness,input:solverInput()},chars:text.length};
+     plan=response.plan;
+    }else if(initialPass){
+     // A synchronous timeout is not a negative feasibility result. Keep the
+     // candidate frontier and resume it with the normal idle budget.
+     const task=beginOptimization(tokens,optimizeWidth,indent,solverOptions);
+     if(!task)return null;
+     const response=advanceOptimization(task,48);
+     if(!response.finished)return {optimizationPending:true,
+      continuation:{kind:'solver',key:planKey,task,witness,input:solverInput()},chars:text.length};
      plan=response.plan;
     }else plan=optimize(tokens,optimizeWidth,indent,{...solverOptions});
     choice={best:plan,baseline:null};
@@ -1533,6 +2184,8 @@
     // Never poison the cache with a timeout. An idle continuation is allowed
     // to revisit the same paragraph, even if its initial pass ran out of time.
     if(plan || cooperative)planCache.set(planKey,choice);
+    exchangePublish(witness,choice,!!cooperative||!!initialPass);
+    }
    }
   }
   // The prefix sum was already built for the DP. Reuse it here instead
@@ -1545,13 +2198,17 @@
   // An optimized paragraph must never contain mid-paragraph ragged lines.
   // If its natural glue cannot be fitted attractively, Chromium's native
   // justified layout is preferable to isolated words and large rivers.
-  const poorLine=choice.best.lines.slice(0,-1).some(line=>
+  const poorLine=choice.best.lines.some((line,i,lines)=>i<lines.length-1&&(
    !line.justify ||
    (line.spaceCount>0 && (line.wordSpacing>Math.max(6.5,(line.naturalSpace||4)*2.0) ||
      line.wordSpacing< -Math.max(1.4,(line.naturalSpace||4)*.27))) ||
    (Math.abs(line.cjkSpacing)>Math.max(5.5,(runs[0]?.fontSize||20)*.28) ||
-    line.cjkSpacing<-(runs[0]?.fontSize||20)*.026));
+    line.cjkSpacing<-(runs[0]?.fontSize||20)*.026)));
   if(poorLine)return null;
+  // Cached solver plans are canonical, uncalibrated layout data. Each
+  // rendering must own its mutable optimizedLines: validate() repairs CJK
+  // spacing in that rendering. Sharing line records with the solver cache
+  // applies an already calibrated plan a second time on replay.
   // Treat a paragraph's line layout as immutable data. Do not reconstruct
   // existing line DOM when this fingerprint is unchanged. This is the crucial
   // DOM-last optimization; resizing may leave most paragraphs untouched.
@@ -1565,7 +2222,7 @@
    wordSpacing:l.wordSpacing,cjkSpacing:l.cjkSpacing,tracking:l.tracking,opticalEnd:l.opticalEnd||0,paintShift:l.paintShift||0,opticalChar:l.opticalChar||'',punctStart:l.punctStart||0,punctStartChar:l.punctStartChar||'',punctRatio:l.punctRatio||0,punctCompression:l.punctCompression||0,bracketRatio:l.bracketRatio||0,bracketCompression:l.bracketCompression||0}));
   if(previous && previous.layoutSignature===layoutSignature){
    return {reuse:true,cachedPreparation:prepared.cached,layoutSignature,lineSignatures,lineLayout,
-    optimizedLines:choice.best.lines,fitWidth:optimizeWidth,
+    optimizedLines:choice.best.lines.map(line=>({...line})),fitWidth:optimizeWidth,
     planOriginWidth:stabilized?(previous.planOriginWidth??previous.fitWidth):optimizeWidth,
     keptBreakPlan:stabilized,breakpoints:choice.best.breakpoints,
     lines:previous.lines,chars:previous.chars,fastSafe:previous.fastSafe};
@@ -1586,13 +2243,13 @@
     Math.sign(old.cjkSpacing)===Math.sign(l.cjkSpacing);
   })){
    return {retarget:true,cachedPreparation:prepared.cached,layoutSignature,lineSignatures,lineLayout,
-    optimizedLines:choice.best.lines,fitWidth:optimizeWidth,
+    optimizedLines:choice.best.lines.map(line=>({...line})),fitWidth:optimizeWidth,
     planOriginWidth:stabilized?(previous.planOriginWidth??previous.fitWidth):optimizeWidth,
     keptBreakPlan:stabilized,breakpoints:choice.best.breakpoints,
     lines:lineLayout.length,chars:text.length,fastSafe:previous.fastSafe};
   }
-  function fragmentsFor(plan){
-   if(!plan||overfull(plan))return null;
+  function fragmentsFor(plan,checked=false){
+   if(!plan||(!checked&&overfull(plan)))return null;
    const fragments=[];
    const spacerBudget=plan.lines.reduce((sum,line)=>sum+(Math.abs(line.cjkSpacing)>.035?
     lineGlueCount(line):0),0);
@@ -1604,7 +2261,16 @@
     // Chinese-English lines: Latin words retain their own natural kerning.
     const gaps=[];
     const tok=plan._tokens;
-    for(let k=line.from;k<line.to-1;k++){
+    // These nonnegative prefix sums already exist for the solver. If no
+    // applicable spacing capacity is present, there cannot be a paint gap.
+    // Include fixed punctuation even when its adjustable ratio is zero.
+    const prefix=geometry.prefix,from=line.from,to=Math.max(from,line.to-1);
+    const needsGaps=tok!==measuredTokens ||
+     prefix.punctFixed[to]>prefix.punctFixed[from] ||
+     ((line.punctRatio||0)>0 && prefix.punctCap[to]>prefix.punctCap[from]) ||
+     ((line.bracketRatio||0)>0 && prefix.edgeCap[to]>prefix.edgeCap[from]) ||
+     (Math.abs(line.cjkSpacing)>.035 && prefix.cjkGaps[to]>prefix.cjkGaps[from]);
+    if(needsGaps)for(let k=line.from;k<line.to-1;k++){
      const t=tok[k];
      if(t.end<=line.start || t.end>=line.end)continue;
      const pairedTrim=(t.punctBase||0)+Math.max(0,t.punctKern-(t.punctBase||0))*(line.punctRatio||0);
@@ -1661,7 +2327,7 @@
    const exact=fragments.map(el=>el.textContent).join('');
    return exact===prepared.sourceText && exact===p.textContent?fragments:null;
   }
-  const fragments=fragmentsFor(choice.best);
+  const fragments=fragmentsFor(choice.best,true);
   if(!fragments){return null;}
   const baselineFragments=choice.baseline?fragmentsFor(choice.baseline):null;
   return {fragments,baselineFragments,baselineLines:choice.baseline?.lines.length||0,
@@ -1670,9 +2336,10 @@
    // Retain that immutable string until commit; detached DOM textContent scans
    // on EVERY idle slice and AGAIN at commit only duplicate the same work.
    sourceText:prepared.sourceText,
+   hasMixedFit:fragments.some(l=>l.classList.contains('folio-kp-mixed-fit'))||!!baselineFragments?.some(l=>l.classList.contains('folio-kp-mixed-fit')),
    hasOpticalMarks:choice.best.lines.some(l=>l.opticalEnd>.02||l.punctStart>.02),
    needsPositiveGlueReview:choice.best.lines.some(l=>l.cjkSpacing>.15),
-   optimizedLines:choice.best.lines,fitWidth:optimizeWidth,
+   optimizedLines:choice.best.lines.map(line=>({...line})),fitWidth:optimizeWidth,
    planOriginWidth:stabilized?(previous?.planOriginWidth??previous?.fitWidth):optimizeWidth,
    keptBreakPlan:stabilized,
    fastSafe:runs.every(r=>r.type==='text'&&r.font===runs[0].font&&
@@ -1838,14 +2505,62 @@
   if(!state){state={entries:new Map(),key:'',invalid:true,stats:null,preparationKey:''};cacheByDoc.set(doc,state);}
   if(!config.enabled){const anchor=restore(doc,config.anchor);return {enabled:false,processed:0,anchor};}
   ensureOpticalVisibilityStyle(doc);
-  const key=[Math.round(available*64)/64,config.key||'',doc.fonts?.status||''].join('|');
-  if(state.key===key&&!state.invalid)return {...state.stats,anchor:config.anchor,unchanged:true};
   const preparationKey=(config.prepKey||config.key||'')+'|'+(doc.fonts?.status||'');
-  const canReuse=!!(state.entries.size && !state.invalid && state.preparationKey===preparationKey);
+  const key=JSON.stringify([Math.round(available*64)/64,config.key||'',preparationKey,...(config.deferAll?['atomic']:[])]);
+  // Global geometry, font generation and source identity gate all reuse.
+  // Restore complex paragraphs individually without discarding safe neighbours.
+  const appendCompatible=!!(config.appendOnly && !state.invalid && state.key===key &&
+   state.available===available && state.entries.size && doc.fonts?.status==='loaded' &&
+   !state.deferredPending?.length && [...state.entries].every(([p,record])=>
+    p.parentNode===doc.body && record.sourceText===p.textContent &&
+    p.childElementCount===record.lines));
+  const appendKeep=new Set();
+  if(appendCompatible&&!config.appendMeasurementsOnly)for(const [p,record] of state.entries){
+   if(record.validatedSafe && record.fastSafe && !record.needsPositiveGlueReview &&
+    (!record.hasOpticalMarks || record.optimizedLines?.every(l=>
+     /^[.,;:!?]?$/.test(l.opticalChar||'')&&!l.punctStartChar)))appendKeep.add(p);
+  }
+  const appendReuse=appendKeep.size>0;
+  if(config.appendOnly&&!appendCompatible)invalidate(doc);
+  if(!config.appendOnly&&state.key===key&&!state.invalid)return {...state.stats,anchor:config.anchor,unchanged:true};
+  const preparationChanged=!!state.preparationKey&&state.preparationKey!==preparationKey;
+  // Preparation generations can change without a different computed font
+  // string (e.g. font-face replacement). Do not reuse the measured widths
+  // from the previous preparation merely because the family name matches.
+  if(preparationChanged){
+   metricsCacheByDoc.delete(doc);inkMetricsCacheByDoc.delete(doc);
+   paintMeasureByDoc.delete(doc);measuredTemplatesByDoc.delete(doc);planCachesByDoc.delete(doc);
+   paragraphCachesByDoc.delete(doc);
+  }
+  const canReuse=!!(!config.deferAll && state.entries.size && !state.invalid && state.preparationKey===preparationKey);
   // A real font or source-style change must restore the author's source
   // before remeasuring. A width-only change does NOT touch existing DOM.
   let anchor=config.anchor;
   if(!canReuse)anchor=restore(doc,anchor);
+  let appendRestoredParagraphs=0,appendPreservedMeasurements=0;
+  if(appendCompatible){
+   const {measured:measuredParagraphCache,eligible:eligibilityCache}=paragraphCaches(doc);
+   let remembered=null;
+   for(const [p,record] of state.entries){
+    if(appendKeep.has(p))continue;
+    if(anchor?.node&&p.contains(anchor.node))remembered=anchorInfo(anchor,p);
+    p.replaceChildren(...record.original.childNodes);
+    p.removeAttribute('data-folio-kp');
+    p.style.removeProperty('--folio-kp-indent');
+    state.entries.delete(p);
+    // Source-certified append does not change inherited font rules. The
+    // original text nodes are now attached again: keep their measurement
+    // only when the entire source and every recorded run still agree.
+    const measured=measuredParagraphCache.get(p);
+    if(measured && measured.key===preparationKey &&
+       measured.sourceText===p.textContent && measured.runs.every(r=>p.contains(r.node)))
+     appendPreservedMeasurements++;
+    else measuredParagraphCache.delete(p);
+    eligibilityCache.delete(p);
+    appendRestoredParagraphs++;
+   }
+   if(remembered)anchor=restoreAnchor(remembered)||anchor;
+  }
   let anchorMemory=null;
   if(anchor?.node){
    const p=anchor.node.parentElement?.closest?.('p,li,dd,blockquote,figcaption');
@@ -1868,12 +2583,12 @@
   // Existing direct API users keep the explicit budget policy. In the live
   // reader, only chapter-opening spread 0 uses geometry-driven prioritization;
   // an existing anchor or a saved later-page position uses the old safe path.
-  const firstPaintProbe= config.visibleFirstPaint && !Number.isFinite(config.budgetMs)
+  const firstPaintProbe= !config.deferAll && config.visibleFirstPaint && !Number.isFinite(config.budgetMs)
    ? visibleOpeningParagraphs(doc,paragraphs,config.visibleFraction) : null;
   const count=firstPaintProbe?firstPaintProbe.targetEnd-firstPaintProbe.priorityStart+1:0;
   // Keep the emergency long-task bound, but do not count the mandatory
   // Chromium visibility probe against the compositor's useful work budget.
-  const initialBudget=Number.isFinite(config.budgetMs)?Math.max(0,config.budgetMs)
+  const initialBudget=config.deferAll?0:Number.isFinite(config.budgetMs)?Math.max(0,config.budgetMs)
    :firstPaintProbe?Math.min(320,Math.max(150,count*24)):defaultBudget;
   const compositionStart=firstPaintProbe?(win.performance?.now?.()||Date.now()):start;
   const priorityOrder=firstPaintProbe?.spread>0
@@ -1881,12 +2596,23 @@
       ...Array.from({length:paragraphs.length},(_,i)=>i)
        .filter(i=>i<firstPaintProbe.priorityStart||i>firstPaintProbe.targetEnd)]
    :null;
-  let budgetStopped=false;
-  const remaining=[];
-  for(let orderIndex=0;orderIndex<paragraphs.length;orderIndex++){
+  let budgetStopped=false,initialContinuation=null,appendRetainedParagraphs=0;
+  const retainedValidation=[];
+  const remaining=config.deferAll?paragraphs:[];
+  if(config.deferAll)skipped=paragraphs.length;
+  for(let orderIndex=0;!config.deferAll&&orderIndex<paragraphs.length;orderIndex++){
    const paragraphIndex=priorityOrder?priorityOrder[orderIndex]:orderIndex;
    const p=paragraphs[paragraphIndex];
    const previous=canReuse?state.entries.get(p):null;
+   if(appendReuse&&previous&&appendKeep.has(p)){
+    processed++;chars+=previous.chars;lines+=previous.lines;
+    unchangedParagraphs++;reusedPreparations++;fastSafe++;appendRetainedParagraphs++;
+    if(previous.hasOpticalMarks)retainedValidation.push([p,previous]);
+    continue;
+   }
+   // Atomic callers intentionally prepare every eligible candidate off-DOM.
+   // Do not infer this policy from a zero time budget: timer resolution can
+   // let a synchronous candidate slip through that boundary.
    if(processed>=MAX_PARAGRAPHS || budgetStopped ||
       (firstPaintProbe&&(priorityOrder?orderIndex>=count:paragraphIndex>firstPaintProbe.targetEnd))||
       (win.performance?.now?.()||Date.now())-compositionStart>initialBudget){
@@ -1896,8 +2622,17 @@
    }
    // Already prepared paragraphs have proven eligible. Re-running DOM-based
    // eligibility would read cloned line markup, not the original EPUB source.
-   if(!previous && !eligibleWithCache(p,win,preparationKey,available)){skipped++;continue;}
-   const result=fitParagraph(p,available,doc,preparationKey,previous);
+   const fresh=previous?null:eligibleWithCache(p,win,preparationKey,available);
+   if(!previous && !fresh){skipped++;continue;}
+   const result=fitParagraph(p,available,doc,preparationKey,previous,null,true,fresh);
+   if(result?.optimizationPending){
+    // Stop the synchronous pass at the first incomplete solver, so its
+    // continuation is the first item in the idle queue. Never lose a
+    // paragraph simply because the machine was busy during first paint.
+    initialContinuation=previous?null:result.continuation;
+    budgetStopped=true;remaining.push(p);
+    if(previous)toNative.push([p,previous]);skipped++;continue;
+   }
    if(!result){if(previous)toNative.push([p,previous]);skipped++;continue;}
    if(result.restoredLayout)restoredLayouts++;
    if(result.keptBreakPlan)stabilizedParagraphs++;
@@ -1946,7 +2681,8 @@
   // not require another expensive multicolumn scrollWidth/layout pass for a
   // sub-2px glue adjustment.  Keep the browser check for new breakpoints,
   // mixed Han/Latin geometry and changes beyond that narrow stable window.
-  const validation=[];
+  // ASCII optical edges still receive the normal post-mount ink validation.
+  const validation=retainedValidation;
   let trustedSpacingUpdates=0;
   for(const [p,result] of pending){
    if(result.restoredLayout){
@@ -1967,21 +2703,25 @@
   }
   state.deferredPending=validation;
   state.refinement=remaining.length?{
-   key,preparationKey,available,remaining,cursor:0,results:[],
+   key,preparationKey,available,remaining,cursor:0,results:[],atomic:!!config.deferAll,
+   pendingOptimization:initialContinuation,
    elapsedMs:0,attempted:0,eligible:0,startedAt:Date.now()
   }:null;
-  state.key=key;state.invalid=false;state.preparationKey=preparationKey;
+  if(state.refinement?.atomic)startAtomicGuard(doc,state.refinement);
+  state.key=key;state.invalid=false;state.preparationKey=preparationKey;state.available=available;
   state.stats={enabled:true,processed,skipped,lines,chars,fastSafe,
-   reusedPreparations,newPreparations,unchangedParagraphs,updatedParagraphs,
+   reusedPreparations,newPreparations,unchangedParagraphs,updatedParagraphs,appendRetainedParagraphs,appendRestoredParagraphs,appendPreservedMeasurements,
    reusedLineNodes,restoredParagraphs,retargetedParagraphs,spacingUpdates,stabilizedParagraphs,trustedSpacingUpdates,retainedOpticalFits,restoredLayouts,
    elapsedMs:(win.performance?.now?.()||Date.now())-start,timestamps,
    firstPaintBudgetMs:initialBudget,
+   ...(config.deferAll?{atomicDeferred:true}:{}),
    visibleFirstPaintTarget:firstPaintProbe?.targetEnd??null,
    visibleFirstPaintFirst:firstPaintProbe?.first??null,
    visibleFirstPaintProbed:firstPaintProbe?.probed??0,
    visibleFirstPaintSpread:firstPaintProbe?.spread??null,
    visibleFirstPaintPriorityStart:firstPaintProbe?.priorityStart??null,
-   progressiveRemaining:remaining.length,progressivePrepared:0,
+   initialSolverDeferred:!!initialContinuation,
+   progressiveRemaining:remaining.length,progressiveReady:false,progressivePrepared:0,
    progressiveCommitted:0,progressiveElapsedMs:0};
   if(!config.deferValidation)validate(doc);
   const remapped=anchorMemory?restoreAnchor(anchorMemory):null;
@@ -1991,19 +2731,63 @@
  // exact document/layout generation; font and width changes invalidate the
  // pending job. The final commit happens once, after ALL candidates have been
  // processed, avoiding a repagination per paragraph (and visible flicker).
+ // One bounded lookahead, only while the current atomic job owns a real
+ // numerical worker flight. Never advance the current solver or publish DOM.
+ function canPrefetchPendingMeasurement(doc){
+  const state=cacheByDoc.get(doc),job=state?.refinement;
+  return !!(job?.atomic&&!state.invalid&&solverFlight?.job===job&&
+   job.pendingOptimization?.kind==='solver'&&job.cursor+1<job.remaining.length&&
+   !job.lookahead&&(state.stats?.processed||0)+job.results.length+1<MAX_PARAGRAPHS);
+ }
+ function prefetchPendingMeasurement(doc,config={}){
+  if(!canPrefetchPendingMeasurement(doc))return {attempted:false};
+  const state=cacheByDoc.get(doc),job=state.refinement;
+  const start=performance.now(),limit=Math.max(1,Math.min(12,Number(config.budgetMs)||1));
+  if(!atomicSourceValid(doc,state,job))return {attempted:false,stale:true,sourceChanged:true};
+  const index=job.cursor+1,p=job.remaining[index];
+  // Mark the single opportunity even for ineligible paragraphs. The normal
+  // frontier still performs eligibility and source checks in original order.
+  job.lookahead={index,paragraph:p,pending:null};
+  if(!p.isConnected||!doc.body.contains(p)||state.entries.has(p))return {attempted:false};
+  const fresh=eligibleWithCache(p,doc.defaultView,job.preparationKey,job.available);
+  if(!fresh)return {attempted:false};
+  if(performance.now()-start>=limit)return {attempted:false};
+  const style=paragraphCachesForNode(p,doc).eligible.get(p)?.measure;
+  const prepared=prepareMeasuredParagraph(p,doc,job.preparationKey,!!style?.autoSpace,null,
+   {budgetMs:Math.max(1,limit-(performance.now()-start)),deadlineMs:start+limit},undefined,fresh);
+  if(prepared?.preparationPending)job.lookahead.pending=prepared.continuation;
+  if(state.stats){
+   state.stats.lookaheadAttempts=(state.stats.lookaheadAttempts||0)+1;
+   if(prepared?.preparationPending)state.stats.lookaheadPartial=(state.stats.lookaheadPartial||0)+1;
+   else if(prepared)state.stats.lookaheadComplete=(state.stats.lookaheadComplete||0)+1;
+  }
+  return {attempted:true,partial:!!prepared?.preparationPending,complete:!!prepared&&!prepared.preparationPending};
+ }
  function refine(doc,config={}){
   const state=cacheByDoc.get(doc),job=state?.refinement;
   if(!job || state.invalid || job.key!==state.key ||
      job.preparationKey!==state.preparationKey)
    return {done:true,stale:true,ready:false};
-  const win=doc.defaultView,now=()=>win.performance?.now?.()||Date.now();
-  const start=now(),limit=Math.max(1,Math.min(35,Number(config.budgetMs)||12));
-  let attempted=0,eligible=0,continuationEligibilitySkips=0;
-  while(job.cursor<job.remaining.length && (attempted===0 || now()-start<limit)){
+  // All stages share the coordinator's clock and deadline. Include the
+  // source guard and paragraph preparation, rather than granting a fresh
+  // full budget to measurement and then another to the numerical solver.
+  const win=doc.defaultView,now=()=>typeof performance!=='undefined'&&performance.now?performance.now():Date.now();
+  const start=now(),limit=Math.max(1,Math.min(35,Number(config.budgetMs)||12)),deadlineMs=start+limit;
+  if(!atomicSourceValid(doc,state,job))return {done:true,stale:true,ready:false,sourceChanged:true};
+  let attempted=0,eligible=0,continuationEligibilitySkips=0,visited=0;
+  while(job.cursor<job.remaining.length && (visited===0 || now()-start<limit)){
+   visited++;
    if((state.stats?.processed||0)+job.results.length>=MAX_PARAGRAPHS){
     job.cursor=job.remaining.length;break;
    }
    const p=job.remaining[job.cursor];
+   if(job.lookahead&&job.lookahead.index<=job.cursor){
+    const ahead=job.lookahead;job.lookahead=null;
+    if(ahead.index===job.cursor&&ahead.paragraph===p&&!job.pendingOptimization&&ahead.pending){
+     job.pendingOptimization=ahead.pending;
+     if(state.stats)state.stats.lookaheadResumed=(state.stats.lookaheadResumed||0)+1;
+    }
+   }
    if(!p.isConnected||!doc.body.contains(p)||state.entries.has(p)){
     job.pendingOptimization=null;job.cursor++;continue;
    }
@@ -2013,15 +2797,18 @@
    // This avoids repeatedly traversing the whole DOM to re-run the same
    // eligibility checks after every 32-token measurement slice.
    if(job.pendingOptimization)continuationEligibilitySkips++;
-   if(!job.pendingOptimization && !eligibleWithCache(p,win,job.preparationKey,job.available)){
+   const fresh=job.pendingOptimization?null:eligibleWithCache(p,win,job.preparationKey,job.available);
+   if(!job.pendingOptimization && !fresh){
     job.pendingOptimization=null;job.cursor++;continue;
    }
    // Stop the DP at a safe candidate boundary when the idle budget expires.
    // The continuation retains only measured tokens and DP tables, never
    // live DOM subtrees. A subsequent call resumes at exactly the next break.
    const budgetLeft=Math.max(1,limit-(now()-start));
+   const priorTask=job.pendingOptimization?.task;
    const result=fitParagraph(p,job.available,doc,job.preparationKey,null,
-    {budgetMs:budgetLeft,pending:job.pendingOptimization});
+    {budgetMs:budgetLeft,deadlineMs,pending:job.pendingOptimization},false,fresh);
+   if(priorTask?.workerAccepted&&state.stats){state.stats.workerAccepted=(state.stats.workerAccepted||0)+1;priorTask.workerAccepted=false;}
    if(result?.optimizationPending){
     job.pendingOptimization=result.continuation;
     break;
@@ -2036,6 +2823,7 @@
   const ready=job.cursor>=job.remaining.length;
   if(state.stats){
    state.stats.progressiveRemaining=job.remaining.length-job.cursor;
+   state.stats.progressiveReady=ready;
    state.stats.progressivePrepared=job.results.length;
    state.stats.progressiveElapsedMs=job.elapsedMs;
    state.stats.eligibilityContinuationSkips=(state.stats.eligibilityContinuationSkips||0)+continuationEligibilitySkips;
@@ -2052,6 +2840,8 @@
   if(!job||job.cursor<job.remaining.length||state.invalid||
      job.key!==state.key||job.preparationKey!==state.preparationKey)
    return {committed:0,stale:true,anchor};
+  if(!atomicSourceValid(doc,state,job))return {committed:0,stale:true,sourceChanged:true,anchor};
+  closeAtomicGuard(job);
   let remembered=null,committed=0,lines=0,chars=0;
   const validation=[];
   for(const [p,result] of job.results){
@@ -2076,6 +2866,7 @@
    state.stats.progressiveCommitted=committed;
    state.stats.progressiveElapsedMs=job.elapsedMs;
    state.stats.progressiveRemaining=0;
+   state.stats.progressiveReady=false;
   }
   if(validation.length)state.deferredPending.push(...validation);
   state.refinement=null;
@@ -2086,7 +2877,11 @@
  // publishers can add masks. If the whole mark cannot be painted inside its
  // own column's safe ink gutter, the entire optimized paragraph is restored.
  // This pass runs ONLY after a real composition, never inside Knuth-Plass DP.
- function opticalPaintBoundaries(doc,pending){
+ function opticalPaintBoundaries(doc,pending,allowAdjust=true,markLists=null){
+  // A batch consisting exclusively of explicit no-mark plans needs no
+  // body geometry, viewport metrics or Canvas initialization for ink.
+  if(pending.every(([,result])=>result?.hasOpticalMarks===false))
+   return {checked:0,unsafe:new Set(),paintAdjustments:[],measurements:0,cacheHits:0,inspectedParagraphs:0,inspectedLines:0};
   const win=doc.defaultView,body=doc.body,br=body.getBoundingClientRect();
   const style=win.getComputedStyle(body),columns=Math.max(1,parseInt(style.columnCount,10)||1);
   const gap=Math.max(0,parseFloat(style.columnGap)||0);
@@ -2096,15 +2891,15 @@
   // Each spread has real external page margins; its inner columns have a
   // separate inter-column gutter. Do not mistake a zero column-gap in the
   // single-column reading mode for zero *paintable* page margin.
-  const viewportWidth=doc.documentElement.clientWidth||win.innerWidth;
+  const viewportWidth=doc.documentElement.clientWidth||win.innerWidth,viewportHeight=win.innerHeight;
   const outerLeft=Math.max(0,br.left),outerRight=Math.max(0,viewportWidth-br.right);
   const innerGutter=Math.min(12,Math.max(0,gap*.38));
   const outerLeftGutter=Math.min(16,outerLeft),outerRightGutter=Math.min(16,outerRight);
-  let record=paintMeasureByDoc.get(doc);
+  let record=allowAdjust?paintMeasureByDoc.get(doc):null;
   if(!record){
    const canvas=doc.createElement('canvas'),ctx=canvas.getContext('2d');
    if(!ctx)return {checked:0,unsafe:new Set(),measurements:0,cacheHits:0};
-   record={ctx,inkCache:new Map()};paintMeasureByDoc.set(doc,record);
+   record={ctx,inkCache:new MetricCache(METRIC_INK_ENTRIES,METRIC_INK_BYTES,128)};if(allowAdjust)paintMeasureByDoc.set(doc,record);
   }
   const {ctx,inkCache}=record;
   const unsafe=new Set(),paintAdjustments=[];let checked=0,measurements=0,cacheHits=0;
@@ -2115,6 +2910,7 @@
    // line. Long Chinese chapters routinely contain hundreds of mostly
    // unmarked lines, so the old loop repeatedly walked empty subtrees.
    const marks=p.querySelectorAll('.folio-kp-optical-end,.folio-kp-punct-start');
+   if(markLists)markLists.set(p,marks);
    if(!marks.length)continue;
    inspectedParagraphs++;
    let activeLine=null,safeColumnLeft=0,safeColumnRight=0,columnRight=0,lr=null;
@@ -2138,11 +2934,10 @@
     if(!ch)continue;
     const cs=win.getComputedStyle(mark),r=mark.getBoundingClientRect();
     const font=cs.font||`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-    let box=inkCache.get(font+'\0'+ch);
+    const key=font+'\0'+ch;let box=inkCache.get(key);
     if(!box){ctx.font=font;try{ctx.fontKerning='auto'}catch{}const m=ctx.measureText(ch);measurements++;
      box={left:m.actualBoundingBoxLeft,right:m.actualBoundingBoxRight};
-     if(inkCache.size>4096)inkCache.clear();
-     inkCache.set(font+'\0'+ch,box);}
+     inkCache.set(key,box);}
     else cacheHits++;
     checked++;
     if(!Number.isFinite(box.left)||!Number.isFinite(box.right)){
@@ -2150,7 +2945,7 @@
     }
     const inkLeft=r.left-box.left,inkRight=r.left+box.right;
     const inView=lr.left>=-0.5&&lr.right<=viewportWidth+0.5&&
-     lr.top<win.innerHeight&&lr.bottom>0;
+     lr.top<viewportHeight&&lr.bottom>0;
     const safeLeft=Math.max(safeColumnLeft,inView?1.5:-Infinity);
     const safeRight=Math.min(safeColumnRight,inView?viewportWidth-1.5:Infinity);
     // The KP plan measures glyph *advances*, but browser painting of a
@@ -2160,7 +2955,7 @@
     // This affects only a single hangable mark, never following text,
     // never changes a line break, and never lets ink cross the safe gutter.
     let paintDelta=0;
-    if(!opening && HANG_END_INK.has(ch) && inkRight<columnRight-1.3 &&
+    if(allowAdjust && !opening && HANG_END_INK.has(ch) && inkRight<columnRight-1.3 &&
        inkLeft>=safeLeft && inkRight<=safeRight){
      const fontSize=parseFloat(cs.fontSize)||20;
      const prior=parseFloat(mark.style.insetInlineStart)||0;
@@ -2174,10 +2969,34 @@
   }
   return {checked,unsafe,paintAdjustments,measurements,cacheHits,inspectedParagraphs,inspectedLines};
  }
+ // Cross-document replay has no optimizer state. Recheck actual ink without
+ // performing another calibration, and compare the actual line geometry and
+ // computed fonts with the already validated source. No DOM writes here.
+ function verifyClonedInk(doc,paragraphs,source){
+  if(paragraphs.length!==source.length||doc.fonts.status!=='loaded')return false;
+  const win=doc.defaultView;
+  const sameStyle=(a,b)=>{const x=win.getComputedStyle(a),y=b.ownerDocument.defaultView.getComputedStyle(b);return ['font','fontKerning','fontFeatureSettings','fontVariationSettings','letterSpacing','wordSpacing','lineHeight','writingMode','direction','visibility','overflowX','overflowY','transform','textShadow','clipPath'].every(k=>x[k]===y[k]);};
+  const pending=[];let expectedMarks=0;
+  for(let i=0;i<paragraphs.length;i++){
+   const p=paragraphs[i],q=source[i];if(!p.isConnected||!q.isConnected||!sameStyle(p,q)||p.innerHTML!==q.innerHTML)return false;
+   const lines=[...p.children].filter(e=>e.classList.contains('folio-kp-line')),old=[...q.children].filter(e=>e.classList.contains('folio-kp-line'));
+   if(lines.length!==old.length)return false;
+   for(let j=0;j<lines.length;j++){
+    const l=lines[j],o=old[j];if(!sameStyle(l,o)||Math.abs(l.clientWidth-o.clientWidth)>1||Math.abs(l.scrollWidth-o.scrollWidth)>1)return false;
+    const marks=l.querySelectorAll('.folio-kp-optical-end,.folio-kp-punct-start'),previous=o.querySelectorAll('.folio-kp-optical-end,.folio-kp-punct-start');
+    if(marks.length!==previous.length)return false;
+    expectedMarks+=marks.length;
+    for(let k=0;k<marks.length;k++)if(!sameStyle(marks[k],previous[k]))return false;
+   }
+   pending.push([p,{}]);
+  }
+  const paint=opticalPaintBoundaries(doc,pending,false);
+  return paint.checked===expectedMarks&&!paint.unsafe.size;
+ }
  // Call after the pagination engine has already measured the column spread.
  // Otherwise scrollWidth on each paragraph forces an early whole-chapter layout.
  // Native fallback is still retained for any actual browser overflow.
- function validate(doc){
+ function validate(doc,anchor=null){
   const state=cacheByDoc.get(doc);
   if(!state?.deferredPending?.length)return {changed:false,checked:0};
   const pending=state.deferredPending;
@@ -2188,7 +3007,14 @@
   // Reuse one DOM Range across the mixed-script lines. Range allocation is
   // unnecessary for successive read-only geometry checks in the same doc.
   let calibrationRange=null;
-  for(const [p] of pending){
+  let calibrationCandidates=0,calibrationSkipped=0;
+  for(const [p,result] of pending){
+   // Fresh render results explicitly record mixed-fit markers in both
+   // candidate trees. Retargeted/unknown plans stay conservative.
+   if(result.hasMixedFit===false){
+    calibrationSkipped++;continue;
+   }
+   calibrationCandidates++;
    for(const line of p.children){
     if(!line.classList.contains('folio-kp-mixed-fit'))continue;
     const gaps=line.querySelectorAll('.folio-kp-ideograph-glue');
@@ -2199,10 +3025,11 @@
     if(!calibrationRange)calibrationRange=doc.createRange();
     calibrationRange.selectNodeContents(line);
     const rendered=calibrationRange.getBoundingClientRect().width;
-    const goal=line.getBoundingClientRect().width-(parseFloat(win.getComputedStyle(line).paddingInlineStart)||0);
+    const lineStyle=win.getComputedStyle(line);
+    const goal=line.getBoundingClientRect().width-(parseFloat(lineStyle.paddingInlineStart)||0);
     const delta=goal-rendered;
     if(Math.abs(delta)<.8)continue;
-    const size=parseFloat(win.getComputedStyle(line).fontSize)||20;
+    const size=parseFloat(lineStyle.fontSize)||20;
     const adjustment=Math.max(-size*.075,Math.min(size*.095,delta/gaps.length));
     if(Math.abs(adjustment)<.02)continue;
     for(const gap of gaps){
@@ -2224,9 +3051,15 @@
   // repaired paragraph undergoes a fresh browser overflow read below.
   const repairs=[];
   const repairsByParagraph=new Map();
+  // Width snapshots belong to the entire read phase, not to an individual
+  // paragraph: any style write can move later multicolumn fragments.
+  const repairWidths=new Map(),repairLineWidths=new Map(),markLists=new Map();
+  let repairWidthReads=0,repairLineWidthReads=0,repairWidthReuses=0,repairLineWidthReuses=0,sharedMarkScans=0;
+  const readRepairWidth=(node,cache)=>{const value=node.scrollWidth-node.clientWidth;cache.set(node,value);return value;};
   for(const [p,result] of pending){
-   if(!p.isConnected || result.fastSafe || result.needsPositiveGlueReview===false ||
-      p.scrollWidth<=p.clientWidth+2)continue;
+   if(!p.isConnected || result.fastSafe || result.needsPositiveGlueReview===false)continue;
+   repairWidthReads++;
+   if(readRepairWidth(p,repairWidths)<=2)continue;
    const children=p.children,lines=result.optimizedLines||[];
    for(let i=0;i<lines.length&&i<children.length;i++){
     const line=children[i],metric=lines[i];
@@ -2237,7 +3070,8 @@
     // Subtract only the actual end-glyph optical allowance, then let the
     // existing bounded positive-glue repair resolve minor physical overflow.
     const optical=Math.max(0,(metric.opticalEnd||0)+(metric.paintShift||0));
-    const excess=line.scrollWidth-line.clientWidth-optical;
+    repairLineWidthReads++;
+    const excess=readRepairWidth(line,repairLineWidths)-optical;
     if(!(excess>1.5))continue;
     const glues=[];
     let count=0;
@@ -2273,7 +3107,7 @@
   // Read all overflow geometry together, BEFORE restoring any paragraph.
   // A write/read cycle for each failing paragraph forces repeated whole-
   // chapter multicolumn layout, even if there are only a few failures.
-  const paint=opticalPaintBoundaries(doc,pending);
+  const paint=opticalPaintBoundaries(doc,pending,true,markLists);
   // Batch every paint correction after all geometry reads. A per-mark
   // relative-position write inside opticalPaintBoundaries would force
   // quadratic Chromium reflows on image-heavy or punctuation-heavy EPUBs.
@@ -2282,16 +3116,51 @@
    mark.style.setProperty('inset-inline-start',shift.toFixed(4)+'px','important');
   }
   if(paint.paintAdjustments?.length)changed=true;
+  // A single correction invalidates ALL prior width snapshots, even if it
+  // belonged to another paragraph. The node lists remain valid: the two
+  // correction phases only write style properties, not DOM structure.
+  if(repairs.length||paint.paintAdjustments?.length){repairWidths.clear();repairLineWidths.clear();}
   const overflow=[];
+  // Final overflow checks are a read-only phase after every paint shift.
+  // Index the first end mark of each direct child in document order once,
+  // rather than querying every line again in the two distinct safety tests.
+  // No cache survives this paragraph or the subsequent restoration writes.
+  let endMarkScans=0,endMarkLineLookups=0,lineGeometryReads=0,lineGeometryReuses=0;
   for(const [p,result] of pending){
    if(!p.isConnected)continue;
    const saved=state.entries.get(p);
-   if(result.fastSafe){
+   if(result.fastSafe && !result.hasOpticalMarks && !result.needsPositiveGlueReview && !paint.unsafe.has(p)){
     if(saved){saved.validatedSafe=true;saved.validatedWidth=result.fitWidth;}
     continue;
    }
    checked++;
-   const excess=p.scrollWidth-p.clientWidth;
+   const excess=repairWidths.has(p)?(repairWidthReuses++,repairWidths.get(p)):p.scrollWidth-p.clientWidth;
+   let endMarks=null;
+   const lineExcesses=new Map();
+   const endMark=line=>{
+    if(!line)return undefined;
+    if(!endMarks){
+     endMarks=new Map();
+     let marks=markLists.get(p);
+     if(marks){sharedMarkScans++;}else{endMarkScans++;marks=p.querySelectorAll('.folio-kp-optical-end');}
+     for(const mark of marks){
+      if(!mark.classList.contains('folio-kp-optical-end'))continue;
+      let child=mark.parentElement;
+      // A child which itself is the mark is not returned by its own
+      // querySelector; match only descendants, as in the original checks.
+      while(child&&child!==p&&child.parentElement!==p)child=child.parentElement;
+      if(child&&child!==p&&!endMarks.has(child))endMarks.set(child,mark);
+     }
+    }
+    endMarkLineLookups++;return endMarks.get(line);
+   };
+   const lineExcess=line=>{
+    if(lineExcesses.has(line)){lineGeometryReuses++;return lineExcesses.get(line);}
+    let value;
+    if(repairLineWidths.has(line)){repairLineWidthReuses++;value=repairLineWidths.get(line);}
+    else{value=line.scrollWidth-line.clientWidth;lineGeometryReads++;}
+    lineExcesses.set(line,value);return value;
+   };
    let safe=excess<=2 && !paint.unsafe.has(p);
    if(!safe && !paint.unsafe.has(p)){
     // A negative start margin exposes the *empty* left bearing of an
@@ -2302,7 +3171,7 @@
     // precise measured leading trim plus a 2px browser rounding margin.
     let edgeAllowance=0;
     for(const [i,line] of (result.optimizedLines||[]).entries()){
-     const lastMark=p.children[i]?.querySelector('.folio-kp-optical-end');
+     const lastMark=endMark(p.children[i]);
      const actualShift=lastMark?(parseFloat(lastMark.style.insetInlineStart)||0):(line.paintShift||0);
      edgeAllowance=Math.max(edgeAllowance,line.punctStart||0,(line.opticalEnd||0)+actualShift);
     }
@@ -2314,10 +3183,24 @@
       // The line scroll rect still includes the *empty* glyph advance
       // eliminated by a negative end margin. We only disregard an excess
       // bounded by that exact glyph's font-ink-limited optical trim.
-      const mark=line.querySelector('.folio-kp-optical-end');
+      const mark=endMark(line);
       const actualShift=mark?(parseFloat(mark.style.insetInlineStart)||0):(measured?.paintShift||0);
-      if(line.scrollWidth-line.clientWidth>(measured?.opticalEnd||0)+actualShift+2.1){safe=false;break;}
+      if(lineExcess(line)>(measured?.opticalEnd||0)+actualShift+2.1){safe=false;break;}
      }
+    }
+   }
+   // Fragmented paragraphs can have a benign aggregate scrollWidth even
+   // when an individual line overflows its own column. Review the lines
+   // that use CJK composition or optical edges independently. A relative
+   // paint shift and the negative end margin are distinct legal allowances;
+   // the ink-boundary check above separately constrains the actual glyph.
+   if(safe && (result.hasOpticalMarks || result.needsPositiveGlueReview)){
+    for(const line of p.children){
+     if(!line.classList.contains('folio-kp-line'))continue;
+     const mark=endMark(line);
+     const allowance=mark?Math.max(0,-(parseFloat(mark.style.marginInlineEnd)||0))+
+      Math.max(0,parseFloat(mark.style.insetInlineStart)||0):0;
+     if(lineExcess(line)>allowance+2.1){safe=false;break;}
     }
    }
    if(safe){
@@ -2336,6 +3219,9 @@
    }else overflow.push([p,result,saved]);
   }
   const baseline=[];
+  // Save the anchor before either baseline or native replacement.
+  let anchorMemory=null;
+  for(const [p] of overflow)if(anchor?.node&&p.contains(anchor.node)){anchorMemory=anchorInfo(anchor,p);break;}
   for(const [p,result,saved] of overflow){
    if(result.baselineFragments && !paint.unsafe.has(p)){
     p.replaceChildren(...result.baselineFragments);
@@ -2343,7 +3229,7 @@
    }
   }
   // One read phase for any attempted baseline alternatives.
-  const toRestore=overflow.filter(([,result])=>!result.baselineFragments);
+  const toRestore=overflow.filter(([p,result])=>!result.baselineFragments||paint.unsafe.has(p));
   for(const [p,result,saved] of baseline){
    if(p.scrollWidth<=p.clientWidth+2){
     state.stats.lines+=result.baselineLines-result.lines;
@@ -2360,8 +3246,13 @@
    removed++;changed=true;
   }
   changed=changed||keptRepairLines>0;
+  state.stats.validationCalibrationCandidatesTotal=(state.stats.validationCalibrationCandidatesTotal||0)+calibrationCandidates;
+  state.stats.validationCalibrationSkippedTotal=(state.stats.validationCalibrationSkippedTotal||0)+calibrationSkipped;
   state.stats.validationMs=(win.performance?.now?.()||Date.now())-started;
   state.stats.validationChecked=checked;
+  for(const [key,value] of Object.entries({validationEndMarkScans:endMarkScans,validationEndMarkLineLookups:endMarkLineLookups,validationLineGeometryReads:lineGeometryReads,validationLineGeometryReuses:lineGeometryReuses,validationRepairWidthReads:repairWidthReads,validationRepairLineWidthReads:repairLineWidthReads,validationRepairWidthReuses:repairWidthReuses,validationRepairLineWidthReuses:repairLineWidthReuses,validationSharedMarkScans:sharedMarkScans})){
+   state.stats[key]=value;state.stats[key+'Total']=(state.stats[key+'Total']||0)+value;
+  }
   state.stats.validationInkChecked=paint.checked;
   state.stats.validationInkMeasurements=paint.measurements;
   state.stats.validationInkCacheHits=paint.cacheHits;
@@ -2385,14 +3276,22 @@
   state.stats.validationRepairLinesTotal=(state.stats.validationRepairLinesTotal||0)+keptRepairLines;
   state.stats.validationRepairLines=keptRepairLines;
   state.stats.validationRepairParagraphs=keptRepairParagraphs;
-  return {changed,checked,removed};
+  const remapped=anchorMemory?restoreAnchor(anchorMemory):null;
+  return {changed,checked,removed,anchor:remapped?{...anchor,...remapped}:anchor};
  }
- function invalidate(doc){const s=cacheByDoc.get(doc);if(s){s.invalid=true;s.refinement=null;}measuredParagraphCache=new WeakMap();eligibilityCache=new WeakMap();metricsCacheByDoc.delete(doc);inkMetricsCacheByDoc.delete(doc);preparedTextCachesByDoc.delete(doc);paintMeasureByDoc.delete(doc);measuredTemplatesByDoc.delete(doc);planCachesByDoc.delete(doc);}
+ // Drop references to an already detached rendering without touching its
+ // nodes: the virtual controller may need that exact DOM for rollback.
+ function releaseDetached(doc){
+  const s=cacheByDoc.get(doc);if(!s)return;
+  if([...s.entries.keys()].some(p=>doc.body.contains(p)))throw Error('cannot release mounted quality layout');
+  closeAtomicGuard(s.refinement);cacheByDoc.delete(doc);
+ }
+ function invalidate(doc){const s=cacheByDoc.get(doc);if(s){closeAtomicGuard(s.refinement);s.invalid=true;s.refinement=null;if(s.stats)s.stats.progressiveReady=false;}paragraphCachesByDoc.delete(doc);metricsCacheByDoc.delete(doc);inkMetricsCacheByDoc.delete(doc);preparedTextCachesByDoc.delete(doc);paintMeasureByDoc.delete(doc);measuredTemplatesByDoc.delete(doc);planCachesByDoc.delete(doc);}
  function stats(doc){return cacheByDoc.get(doc)?.stats||null;}
  // Diagnostics contain counts/estimated bytes only, never text or font data.
  function cacheStats(doc){const plans=planCachesByDoc.get(doc);return {
   plans:plans?.size||0,estimatedPlanBytes:plans?.bytes||0,
-  planEvictions:plans?.evictions||0,planByteBudget:MAX_PLAN_CACHE_BYTES,
+  planEvictions:plans?.evictions||0,planHits:plans?.hits||0,planMisses:plans?.misses||0,planByteBudget:MAX_PLAN_CACHE_BYTES,
   planEntryBudget:MAX_PLAN_CACHE_ENTRIES,
   measuredTemplates:measuredTemplatesByDoc.get(doc)?.size||0,
   estimatedTemplateBytes:measuredTemplatesByDoc.get(doc)?.bytes||0,
@@ -2400,7 +3299,16 @@
   preparedTexts:preparedTextCachesByDoc.get(doc)?.size||0,
   estimatedPreparedTextBytes:preparedTextCachesByDoc.get(doc)?.bytes||0,
   preparedTextByteBudget:MAX_PREPARED_TEXT_BYTES,
-  glyphWidths:metricsCacheByDoc.get(doc)?.size||0
+  glyphWidths:metricsCacheByDoc.get(doc)?.size||0,
+  estimatedGlyphWidthBytes:metricsCacheByDoc.get(doc)?.bytes||0,
+  glyphWidthByteBudget:METRIC_WIDTH_BYTES,
+  glyphWidthEvictions:metricsCacheByDoc.get(doc)?.evictions||0,
+  glyphWidthSkipped:metricsCacheByDoc.get(doc)?.skipped||0,
+  estimatedGlyphInkBytes:inkMetricsCacheByDoc.get(doc)?.bytes||0,
+  glyphInkByteBudget:METRIC_INK_BYTES,
+  glyphInkEvictions:inkMetricsCacheByDoc.get(doc)?.evictions||0,
+  estimatedPaintInkBytes:paintMeasureByDoc.get(doc)?.inkCache?.bytes||0,
+  paintInkByteBudget:METRIC_INK_BYTES
  };}
- return {typeset,refine,commitRefinement,validate,restore,invalidate,stats,cacheStats,tokenize,discretionaryTokens,breakAfter,optimize,nodesFor,populateWidths,version:'1.51.0'};
+ return {typeset,refine,solvePendingInWorker,canPrefetchPendingMeasurement,prefetchPendingMeasurement,commitRefinement,validate,verifyClonedInk,restore,retainRestoredMeasurements,restoreMeasurementOverlap,releaseDetached,invalidate,stats,cacheStats,createPlanExchange,tokenize,discretionaryTokens,breakAfter,optimize,nodesFor,populateWidths,version:'1.52.50'};
 });
