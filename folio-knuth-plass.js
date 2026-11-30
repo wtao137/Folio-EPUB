@@ -17,7 +17,10 @@
  const JOINERS = /[\u00a0\u200b\u200d\u2060\ufeff]/u;
  const HAN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
  const IDEOGRAPH = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u;
- const isIdeographToken = t=>t?.kind==='cjk'&&IDEOGRAPH.test(t.text);
+ // A Han ideographic variation sequence is one glyph, not a second
+ // letter. Keep IDEOGRAPH narrow for the BMP-only DOM tracking fast path.
+ const HAN_VARIANT=/^\p{Script=Han}[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]$/u;
+ const isIdeographToken = t=>t?.kind==='cjk'&&(IDEOGRAPH.test(t.text)||HAN_VARIANT.test(t.text));
  // Optical margin alignment. These caps are deliberately conservative:
  // punctuation ink can extend a little beyond the justified text measure,
  // without moving glyphs inside the line, touching MathML, or changing text.
@@ -134,6 +137,11 @@
  // name. Two books may both declare 'BookSerif' with different @font-face.
  const metricsCacheByDoc = new WeakMap();
  const inkMetricsCacheByDoc = new WeakMap();
+ // Exact discretionary-word shape tables can be shared by differently worded
+ // paragraphs in one EPUB document. The cache owns no DOM nodes and is reset
+ // with the document's font-measurement generation.
+ const discretionaryShapesByDoc = new WeakMap();
+ const MAX_DISCRETIONARY_SHAPES=96,MAX_DISCRETIONARY_SHAPE_BYTES=512*1024;
  const measureContexts = new WeakMap();
  // Keep Canvas metrics document-local and bounded by estimated retained key
  // size as well as entry count. FIFO hits do not mutate Map order: the hot
@@ -184,12 +192,20 @@
  class ScanAnchors {
   constructor(maxEntries,maxBytes){this.maxEntries=Math.floor(maxEntries/4);this.maxBytes=Math.floor(maxBytes/4);this.keys=new Map();this.bytes=0;}
   admit(key,weight){if(!this.keys.has(key)&&this.keys.size<this.maxEntries&&this.bytes+weight<=this.maxBytes){this.keys.set(key,weight);this.bytes+=weight;}}
+  // Only an actual cache hit can displace an existing anchor. Sequential
+  // first admissions still cannot pollute the protected working set.
+  touch(key,weight){
+   if(this.keys.has(key)){const existing=this.keys.get(key);this.keys.delete(key);this.keys.set(key,existing);return;}
+   if(!this.maxEntries||!Number.isFinite(weight)||weight<0||weight>this.maxBytes)return;
+   while(this.keys.size&&(this.keys.size>=this.maxEntries||this.bytes+weight>this.maxBytes))this.remove(this.keys.keys().next().value);
+   this.admit(key,weight);
+  }
   remove(key){const weight=this.keys.get(key);if(weight!==undefined){this.bytes-=weight;this.keys.delete(key);}}
   clear(){this.keys.clear();this.bytes=0;}
   victim(cache){for(const key of cache.keys())if(!this.keys.has(key))return key;return cache.keys().next().value;}
  }
  class BoundedPlanCache extends Map {
-  constructor(scanResistant=false){super();this.bytes=0;this.weights=new Map();this.evictions=0;this.hits=0;this.misses=0;this.revision=0;this.anchors=scanResistant?new ScanAnchors(MAX_PLAN_CACHE_ENTRIES,MAX_PLAN_CACHE_BYTES):null;}
+  constructor(scanResistant=false){super();this.bytes=0;this.weights=new Map();this.evictions=0;this.hits=0;this.misses=0;this.revision=0;this.skipped=0;this.anchors=scanResistant?new ScanAnchors(MAX_PLAN_CACHE_ENTRIES,MAX_PLAN_CACHE_BYTES):null;}
   static estimate(key,choice){
    const plan=choice?.best;
    return Math.max(128, 2 * key.length +
@@ -198,7 +214,7 @@
   }
   get(key){
    const value=super.get(key);
-   if(value!==undefined){this.hits++;super.delete(key);super.set(key,value);this.anchors?.admit(key,this.weights.get(key));}else this.misses++;
+   if(value!==undefined){this.hits++;super.delete(key);super.set(key,value);this.anchors?.touch(key,this.weights.get(key));}else this.misses++;
    return value;
   }
   delete(key){
@@ -210,7 +226,10 @@
   set(key,value){
    if(super.has(key))this.delete(key);
    const weight=BoundedPlanCache.estimate(key,value);
-   if(weight>MAX_PLAN_CACHE_BYTES)return this;
+   // If the protected working set leaves too little room, evicting every
+   // ordinary entry would still end by evicting this newly admitted key.
+   // Reject before insertion, so the existing working set survives.
+   if(weight>MAX_PLAN_CACHE_BYTES-(this.anchors?.bytes||0)){this.skipped++;return this;}
    super.set(key,value);this.revision++;this.weights.set(key,weight);this.bytes+=weight;this.anchors?.admit(key,weight);
    while(this.size>MAX_PLAN_CACHE_ENTRIES || this.bytes>MAX_PLAN_CACHE_BYTES){
     this.delete(this.anchors?this.anchors.victim(this):super.keys().next().value);this.evictions++;
@@ -236,7 +255,7 @@
  }
  function createPlanExchange({reusePreparedText=false,scanResistant=false}={}){
   const cache=new BoundedPlanCache(scanResistant),scope={cache,closed:false,rejectedImports:0,
-   reusePreparedText:!!reusePreparedText,scanResistant:!!scanResistant,planContext:null,planContextChanges:0,textCache:null,textHits:0,textMisses:0,warmedTexts:0,hyphenator:null,hyphenPoints:null};
+   reusePreparedText:!!reusePreparedText,scanResistant:!!scanResistant,planContext:null,planContextChanges:0,textCache:null,textHits:0,textMisses:0,warmedTexts:0};
   return Object.freeze({
    attach(doc){if(scope.closed||!doc?.body)throw Error('invalid plan exchange document');
     if(planExchangesByDoc.get(doc)!==scope)planExchangesByDoc.set(doc,scope);},
@@ -260,7 +279,7 @@
     target.set(key,tokens);scope.warmedTexts++;return true;
    },
    detach(doc){if(planExchangesByDoc.get(doc)===scope)planExchangesByDoc.delete(doc);},
-   close(){scope.closed=true;cache.clear();scope.textCache?.clear();scope.textCache=null;scope.hyphenator=null;scope.hyphenPoints=null;},
+   close(){scope.closed=true;cache.clear();scope.textCache?.clear();scope.textCache=null;},
    exportRecords(){if(scope.closed)return [];return [...cache].filter(([key,v])=>validStoredPlan(v.best)).map(([key,v])=>[key,JSON.parse(JSON.stringify(v.best))]);},
    // LRU hits change ordering, not the persisted solver records.
    contentRevision(){return scope.closed?null:cache.revision;},
@@ -276,7 +295,7 @@
     for(const [key,best] of records)cache.set(key,{best:best===null?null:JSON.parse(JSON.stringify(best)),baseline:null,imported:true});
     return true;
    },
-   stats(){return {closed:scope.closed,entries:cache.size,estimatedBytes:cache.bytes,hits:cache.hits,misses:cache.misses,evictions:cache.evictions,rejectedImports:scope.rejectedImports,textEntries:scope.textCache?.size||0,estimatedTextBytes:scope.textCache?.bytes||0,textHits:scope.textHits,textMisses:scope.textMisses,warmedTexts:scope.warmedTexts,planContextChanges:scope.planContextChanges,protectedPlans:cache.anchors?.keys.size||0,protectedPlanBytes:cache.anchors?.bytes||0,protectedTexts:scope.textCache?.anchors?.keys.size||0,protectedTextBytes:scope.textCache?.anchors?.bytes||0};}
+   stats(){return {closed:scope.closed,entries:cache.size,estimatedBytes:cache.bytes,hits:cache.hits,misses:cache.misses,evictions:cache.evictions,skippedPlans:cache.skipped,skippedTexts:scope.textCache?.skipped||0,rejectedImports:scope.rejectedImports,textEntries:scope.textCache?.size||0,estimatedTextBytes:scope.textCache?.bytes||0,textHits:scope.textHits,textMisses:scope.textMisses,warmedTexts:scope.warmedTexts,planContextChanges:scope.planContextChanges,protectedPlans:cache.anchors?.keys.size||0,protectedPlanBytes:cache.anchors?.bytes||0,protectedTexts:scope.textCache?.anchors?.keys.size||0,protectedTextBytes:scope.textCache?.anchors?.bytes||0};}
   });
  }
  function exchangeKey(doc,planKey,tokens,options){
@@ -370,9 +389,9 @@
  // least recently used items; no retained entry affects layout correctness.
  class BoundedReusableCache extends Map {
   constructor(maxEntries,maxBytes,estimate,scanResistant=false){super();this.maxEntries=maxEntries;
-   this.maxBytes=maxBytes;this.estimate=estimate;this.bytes=0;this.weights=new Map();this.evictions=0;this.anchors=scanResistant?new ScanAnchors(maxEntries,maxBytes):null;}
+   this.maxBytes=maxBytes;this.estimate=estimate;this.bytes=0;this.weights=new Map();this.evictions=0;this.skipped=0;this.anchors=scanResistant?new ScanAnchors(maxEntries,maxBytes):null;}
   get(key){const value=super.get(key);
-   if(value!==undefined){super.delete(key);super.set(key,value);}
+   if(value!==undefined){super.delete(key);super.set(key,value);this.anchors?.touch(key,this.weights.get(key));}
    return value;}
   delete(key){const weight=this.weights.get(key);
    if(weight!==undefined){this.bytes-=weight;this.weights.delete(key);}
@@ -380,7 +399,9 @@
   clear(){super.clear();this.weights.clear();this.bytes=0;this.anchors?.clear();}
   set(key,value){if(super.has(key))this.delete(key);
    const weight=this.estimate(key,value);
-   if(weight>this.maxBytes)return this;
+   // Preserve the ordinary LRU entries if the new key cannot coexist with
+   // the protected working set. Exact cached values remain optional hints.
+   if(weight>this.maxBytes-(this.anchors?.bytes||0)){this.skipped++;return this;}
    super.set(key,value);this.weights.set(key,weight);this.bytes+=weight;this.anchors?.admit(key,weight);
    while(this.size>this.maxEntries||this.bytes>this.maxBytes){
     this.delete(this.anchors?this.anchors.victim(this):super.keys().next().value);this.evictions++;}
@@ -419,6 +440,24 @@
   for(let i=0;i<str.length-1;i++){const c=str.charCodeAt(i);if(c>=0xd800&&c<=0xdbff){const next=str.charCodeAt(i+1);if(next>=0xdc00&&next<=0xdfff){count--;i++;}}}
   return count;
  };
+ // Non-fullwidth Latin letters and ASCII digits. Preserve source text:
+ // decomposed accents must measure like their precomposed equivalents.
+ const autoLatinBase=ch=>ch.charCodeAt(0)<=0x7f?/^[A-Za-z0-9]$/u.test(ch):
+  (!/[\uFF21-\uFF3A\uFF41-\uFF5A]/u.test(ch)&&/^\p{Script=Latin}$/u.test(ch)&&/^\p{L}$/u.test(ch));
+ const autoLatinMark=ch=>/^\p{M}$/u.test(ch)&&/^\p{Diacritic}$/u.test(ch);
+ function autoLatinEdge(text,leading){
+  if(leading)return autoLatinBase(first(text));
+  // Walk only the trailing diacritics (not the whole word). Variation
+  // selectors, enclosing marks and joiners are deliberately not accents.
+  let end=text.length,ch=last(text);
+  while(ch&&ch.charCodeAt(0)>0x7f&&autoLatinMark(ch)){
+   end-=ch.length;
+   if(end<=0)return false;
+   const code=text.charCodeAt(end-1),prev=text.charCodeAt(end-2);
+   ch=code>=0xdc00&&code<=0xdfff&&prev>=0xd800&&prev<=0xdbff?text.slice(end-2,end):text[end-1];
+  }
+  return autoLatinBase(ch);
+ }
  const cls = (str)=> str===ATOM ? 'math' : str===CODE_ATOM ? 'code' : str===NOTE_ATOM ? 'note' : WS.test(str) ? 'space' : isCJK(str) ? 'cjk' : 'western';
  function graphemes(text){
   // ASCII-only paragraphs are common in English EPUBs. Running Intl.Segmenter
@@ -451,13 +490,25 @@
   // The Latin-only tokenizer above is already linear. For ordinary BMP
   // Han plus Latin prose, the grapheme iterator needlessly creates hundreds
   // of SegmentData objects; a simple code-unit walk is exactly equivalent.
+  // U+2019 is both a closing quotation mark and a typographic apostrophe.
+  // Inside a Latin word/number it is not an independent CJK breakpoint.
+  // Determine contextual positions once, without contaminating the global
+  // BMP character-class cache; retain combining marks in the left context.
+  let wordApostrophes=null;
+  if(text.includes('’')){
+   const pattern=/[\p{Script=Latin}\p{Nd}]\p{M}*’(?=[\p{Script=Latin}\p{Nd}])/gu;
+   for(const match of text.matchAll(pattern)){
+    if(!wordApostrophes)wordApostrophes=new Set();
+    wordApostrophes.add(match.index+match[0].length-1);
+   }
+  }
   const out=[];
   if(FAST_SIMPLE_HAN.test(text)){
    for(let i=0;i<text.length;i++){
     const part=text[i],code=text.charCodeAt(i),prev=out[out.length-1];
     let id=simpleClassCodes[code];
     if(!id){id=simpleClasses.indexOf(cls(part));simpleClassCodes[code]=id;}
-    const kind=simpleClasses[id];
+    const kind=wordApostrophes?.has(i)?'western':simpleClasses[id];
     // FAST_SIMPLE_HAN excludes U+2010/U+2011/U+2013, so only ASCII
     // hyphens can create these breaks in the admitted repertoire.
     if(prev && kind==='western' && prev.kind==='western' && prev.text.endsWith('-') && part!=='-'){
@@ -470,7 +521,7 @@
    return out;
   }
   for(const unit of graphemes(text)){
-   let kind=cls(unit.part);
+   let kind=wordApostrophes?.has(unit.start)?'western':cls(unit.part);
    // Never expose a soft-hyphen or joiner as an independent CJK line boundary.
    if(JOINERS.test(unit.part))kind='western';
    const prev=out[out.length-1];
@@ -487,13 +538,20 @@
   const englishPatterns=!language || /^(en|zh|ja|ko)(?:[-_]|$)/i.test(language);
   return englishPatterns && typeof window!=='undefined'?window.FolioHyphenation:null;
  }
+ // Lexical cache validity is independent of page geometry and font metrics.
+ // A replacement hyphenator invalidates only discretionary-break records;
+ // plain tokens remain correct. Apply the same rule to both cache scopes.
+ function validateLexicalHyphenator(cache,hyphenator){
+  if(hyphenator?.points&&(cache.hyphenator!==hyphenator||cache.hyphenPoints!==hyphenator.points)){
+   if(cache.hyphenator)for(const key of cache.keys())if(key.startsWith('hyphen|'))cache.delete(key);
+   cache.hyphenator=hyphenator;cache.hyphenPoints=hyphenator.points;
+  }
+  return cache;
+ }
  function sharedPreparedTextCache(shared,hyphenator){
   if(!shared.textCache)shared.textCache=new BoundedReusableCache(
    128,1024*1024,(k,v)=>2*k.length+152*v.length+128,shared.scanResistant);
-  if(hyphenator?.points&&(shared.hyphenator!==hyphenator||shared.hyphenPoints!==hyphenator.points)){
-   shared.textCache.clear();shared.hyphenator=hyphenator;shared.hyphenPoints=hyphenator.points;
-  }
-  return shared.textCache;
+  return validateLexicalHyphenator(shared.textCache,hyphenator);
  }
  function preparedTokens(text,hyphenator,doc){
   const scope=planExchangesByDoc.get(doc);
@@ -509,10 +567,13 @@
    if(!preparedTextCache){preparedTextCache=new BoundedReusableCache(
     MAX_PREPARED_TEXT,MAX_PREPARED_TEXT_BYTES,(k,v)=>2*k.length+152*v.length+128);
     preparedTextCachesByDoc.set(doc,preparedTextCache);}
+   validateLexicalHyphenator(preparedTextCache,hyphenator);
   }
   const key=(hasHyphenator?'hyphen|':'plain|')+text;
   let prepared=preparedTextCache.get(key);
   if(shared){if(prepared!==undefined)shared.textHits++;else shared.textMisses++;}
+  else if(prepared!==undefined)preparedTextCache.lexicalHits=(preparedTextCache.lexicalHits||0)+1;
+  else preparedTextCache.lexicalMisses=(preparedTextCache.lexicalMisses||0)+1;
   if(!prepared){
    const base=tokenize(text);
    prepared=hasHyphenator?discretionaryTokens(base,hyphenator):base;
@@ -528,18 +589,27 @@
    // Keep technical identifiers, acronyms and mixed-case proper names intact;
    // en-US word patterns are not intended for JavaScript / OpenAI / LHC-style
    // identifiers even when the surrounding paragraph is English prose.
-   if(t.kind!=='western'||!(/^[a-zA-Z]{7,}$/).test(t.text) ||
-      /[a-z][A-Z]/.test(t.text) || /^[A-Z]{2,}$/.test(t.text)){
+   // Sentence punctuation belongs to the source token, not the dictionary word.
+   // Keep outer punctuation attached; reject internal punctuation and identifiers.
+   const match=t.kind==='western'&&/^([("'“‘]*)([a-zA-Z]{7,})([.,;:!?\)"'”’]*)$/u.exec(t.text);
+   const word=match&&match[2];
+   if(!word||/[a-z][A-Z]/.test(word)||/^[A-Z]{2,}$/.test(word)){
     result.push(t);continue;
    }
-   const points=hyphenator.points(t.text).filter(point=>point>=2 && t.text.length-point>=3);if(!points.length){result.push(t);continue;}
+   const points=hyphenator.points(word).filter(point=>point>=2 && word.length-point>=3);
+   // Bound the quadratic exact substring table. An unusually long word
+   // with many breakpoints is left intact rather than approximated.
+   if(!points.length||points.length>=12||word.length>96){result.push(t);continue;}
+   const shapeCount=points.length+1;let shapeIndex=0;
+   const leading=match[1].length;
    let prev=0;
    for(const point of points){
-    result.push({...t,text:t.text.slice(prev,point),start:t.start+prev,end:t.start+point,
-     hyphenBreak:true,hyphenPenalty:(point===2||t.text.length-point===3)?720:(point===3||t.text.length-point===4)?425:(point===4)?335:175,hyphenWidth:0,width:0});prev=point;
+    const offset=leading+point;
+    result.push({...t,text:t.text.slice(prev,offset),start:t.start+prev,end:t.start+offset,
+     shapeCount,shapeIndex:shapeIndex++,hyphenBreak:true,hyphenPenalty:(point===2||word.length-point===3)?720:(point===3||word.length-point===4)?425:(point===4)?335:175,hyphenWidth:0,width:0});prev=offset;
    }
    result.push({...t,text:t.text.slice(prev),start:t.start+prev,end:t.end,
-    hyphenBreak:false,hyphenWidth:0,width:0});
+    shapeCount,shapeIndex,hyphenBreak:false,hyphenWidth:0,width:0});
   }
   return result;
  }
@@ -603,6 +673,7 @@
   const n=tokens.length,size=n+1;
   const w=new Float64Array(size),sh=new Float64Array(size);
   const edgeFlags=new Uint8Array(n);let previousPunctuation=false;
+  let shapeStart=null,shapeMaxShrink=0;
   const spaces=new Uint32Array(size),spaceWidth=new Float64Array(size);
   const cjkGaps=new Uint32Array(size),cjkCap=new Float64Array(size);
   const letters=new Uint32Array(size),punctCap=new Float64Array(size);
@@ -610,6 +681,11 @@
   for(let i=0;i<n;i++){
    const t=tokens[i],k=i+1,space=t.kind==='space';
    w[k]=w[i]+t.width+(t.afterAuto||0);
+   if(t.shapeCorrection){
+    if(!shapeStart)shapeStart=new Array(n);
+    shapeStart[i]=t.shapeCorrection;
+    for(const delta of t.shapeCorrection)shapeMaxShrink=Math.max(shapeMaxShrink,-delta);
+   }
    punctCap[k]=punctCap[i]+Math.max(0,(t.punctKern||0)-(t.punctBase||0));
    punctFixed[k]=punctFixed[i]+(t.punctBase||0);
    punctAim[k]=punctAim[i]+(t.punctAim||0);
@@ -627,7 +703,7 @@
    cjkCap[k]=cjkCap[i]+(t.afterStretch||0);
    letters[k]=letters[i]+(space?1:glyphLength(t.text));
   }
-  return {w,sh,spaces,spaceWidth,cjkGaps,cjkCap,letters,punctCap,punctFixed,punctAim,edgeCap,edgeFlags};
+  return {w,sh,spaces,spaceWidth,cjkGaps,cjkCap,letters,punctCap,punctFixed,punctAim,edgeCap,edgeFlags,shapeStart,shapeMaxShrink};
  }
  // Use one coherent physical glue model in the DP and in the renderer.
  // Western spaces may shrink/stretch; Han--Han gaps may only expand. Compare
@@ -681,6 +757,7 @@
    }else if(i>=6 && i<=12){
     stretch=Math.min(maxCJK,cjkGaps*fontEm*.145*MIXED_CJK_RATIOS[i-6]);
    }else stretch=preferred;
+   if(i>0&&stretch===0 || i>1&&stretch===clamped)continue;
    const western=missing-stretch;
    const perSpace=western/spaces;
    const wr=naturalSpace>0?perSpace/naturalSpace:0;
@@ -703,7 +780,7 @@
  // The same safe punctuation capacities participate in both the dynamic
  // program and the DOM renderer. Only the selected fraction of each pair is
  // applied; mark shapes and semantic text are never scaled or substituted.
- function lineMetrics(tokens,prefix,from,to,goal,final,alignment,fontSize=20,allowTracking=true,paragraphIndent=0,scoreOnly=false){
+ function lineMetrics(tokens,prefix,from,to,goal,final,alignment,fontSize=20,allowTracking=true,paragraphIndent=0,scoreOnly=false,scratch=null){
   let start=from,end=to;
   while(start<end&&tokens[start].kind==='space')start++;
   while(end>start&&tokens[end-1].kind==='space')end--;
@@ -734,7 +811,12 @@
   const punctAim=Math.max(0,prefix.punctAim[end]-prefix.punctAim[start]-(tail.punctAim||0));
   const preferredRatio=punctCapacity>.001?Math.max(.48,Math.min(.90,punctAim/punctCapacity)):.70;
   const bracketCapacity=Math.max(0,prefix.edgeCap[end]-prefix.edgeCap[start]-(tail.edgeKern||0));
-  const coreWidth=prefix.w[end]-prefix.w[start]-(tail.afterAuto||0)-punctStart-punctFixed+
+  // Prefix advances preserve shaping when the word is not broken. If a
+  // line begins inside a discretionary word, use the measured substring
+  // rather than subtracting two context-dependent prefix advances.
+  const shape=prefix.shapeStart?.[start];
+  const shapeDelta=shape?shape[Math.min(end-start,shape.length)-1]:0;
+  const coreWidth=prefix.w[end]-prefix.w[start]+shapeDelta-(tail.afterAuto||0)-punctStart-punctFixed+
     (!final&&tail.hyphenBreak?(tail.hyphenWidth||0):0)-basicEnd;
   const additionalInkHang=basicEnd>0 && tail.opticalExtra>0 && coreWidth>=goal-fontSize*.34
     ?tail.opticalExtra:0;
@@ -763,7 +845,7 @@
   const cjkGaps=prefix.cjkGaps[end]-prefix.cjkGaps[start]-(tail.afterStretch>0?1:0);
   const cjkCapacity=prefix.cjkCap[end]-prefix.cjkCap[start]-(tail.afterStretch||0);
   const glyphCount=prefix.letters[end]-prefix.letters[start];
-  const propose=(ratio)=>{
+  const propose=(ratio,out)=>{
    // Han-to-bracket empty bearings are a *reserve*, not normal punctuation
    // spacing. Use them only when the high-contraction candidates win.
    const edgeRatio=Math.max(0,Math.min(1,(ratio-.80)/.20));
@@ -772,14 +854,18 @@
    const missing=goal-width;
    const relativeShortfall=Math.max(0,missing)/Math.max(1,goal);
    let tracking=0;
-   let properties={justify:false,justifyMode:'none',wordSpacing:0,cjkSpacing:0,
-    ratio:relativeShortfall,badness:0};
+   // Do not allocate a ragged-line record before knowing the candidate
+   // uses it. Justified lines get their record from the glue solver; rejected
+   // lines allocate neither. Keep identical field values and arithmetic.
+   let properties;
    if(final){
     if(missing<-.35)return null;
-    properties.badness=width<goal*.16?17000:width<goal*.30?6500:width<goal*.44?1100:0;
+    properties={justify:false,justifyMode:'none',wordSpacing:0,cjkSpacing:0,
+     ratio:relativeShortfall,badness:width<goal*.16?17000:width<goal*.30?6500:width<goal*.44?1100:0};
    }else if(alignment!=='justify'){
     if(missing<-.35)return null;
-    properties.badness=2300*relativeShortfall**2;
+    properties={justify:false,justifyMode:'none',wordSpacing:0,cjkSpacing:0,
+     ratio:relativeShortfall,badness:2300*relativeShortfall**2};
    }else if(cjkGaps>0){
     const fit=fitMixedGlue(missing,spaces,naturalSpace,cjkGaps,cjkCapacity);
     if(fit)properties=fit;
@@ -793,7 +879,8 @@
     if(fit){properties=fit;properties.badness+=3500*(tracking/fontSize)**2;}
     else if(missing>=-.35){tracking=0;const q=missing/(spaces*naturalSpace);properties={justify:true,justifyMode:'spaces',wordSpacing:missing/spaces,cjkSpacing:0,ratio:q,badness:3800+6000*Math.max(0,q-.92)**2};}
     else return null;
-   }else if(missing>=-.35){properties.badness=50000+20000*relativeShortfall**2;}
+   }else if(missing>=-.35){properties={justify:false,justifyMode:'none',wordSpacing:0,cjkSpacing:0,
+    ratio:relativeShortfall,badness:50000+20000*relativeShortfall**2};}
    else return null;
    // Mild optical contraction is preferable to leaving two enormous side
    // bearings, but strongly compressed pairs should not distort the rhythm
@@ -808,9 +895,16 @@
    }
    // Candidate scoring (local and worker) needs no paint geometry. Keep every field
    // used by fitness, score and candidate selection, but omit paint metadata.
-   if(scoreOnly)return {justify:properties.justify,ratio:properties.ratio,badness:properties.badness,
-    width,missing,spaces,naturalSpace,cjkGaps,goal,fontSize,
-    wordSpacing:properties.wordSpacing,cjkSpacing:properties.cjkSpacing};
+   if(scoreOnly){
+    // Scratch records belong to this numerical scoring pass only. The DP
+    // must copy a provisional winner before scoring another candidate.
+    const record=out||{};
+    record.justify=properties.justify;record.ratio=properties.ratio;record.badness=properties.badness;
+    record.width=width;record.missing=missing;record.spaces=spaces;record.naturalSpace=naturalSpace;
+    record.cjkGaps=cjkGaps;record.goal=goal;record.fontSize=fontSize;
+    record.wordSpacing=properties.wordSpacing;record.cjkSpacing=properties.cjkSpacing;
+    return record;
+   }
    return {justify:properties.justify,justifyMode:properties.justifyMode,
     wordSpacing:properties.wordSpacing,cjkSpacing:properties.cjkSpacing,
     ratio:properties.ratio,badness:properties.badness,
@@ -820,7 +914,7 @@
     punctRatio:ratio,punctCompression:punctFixed+punctCapacity*ratio,punctCapacity,
     bracketRatio:edgeRatio,bracketCompression:bracketCapacity*edgeRatio,bracketCapacity};
   };
-  if(punctCapacity+bracketCapacity<.035)return propose(0);
+  if(punctCapacity+bracketCapacity<.035)return propose(0,scratch?.[0]);
   // A tiny bounded candidate set avoids introducing any browser measurements
   // or another optimization pass. The minimum-fit candidate permits the
   // punctuation to save a near-overfull line only when needed.
@@ -836,24 +930,36 @@
   const requiredRatio=Math.max(.48,boundedRequired);
   // Avoid allocating candidates and evaluating the same ratio twice. This
   // is a hot path: KP explores many candidate breaks per long Han paragraph.
-  let best=null;
+  let best=null,slot=0;
   // Without any compressible punctuation the four trial ratios produce
   // identical glyph widths, glue, demerits and break decisions. In long
   // prose this occurs for the majority of candidate lines: evaluate the
   // full mixed-script glue model only once instead of four times. Keep
   // all four trials whenever either kind of punctuation contraction exists.
   const ratioTrials=punctCapacity<=0 && bracketCapacity<=0 ? 1 : 4;
+  const loose=final?.28:.48, preferred=final?Math.max(.32,preferredRatio*.75):preferredRatio;
   for(let i=0;i<ratioTrials;i++){
    // A ragged final line has no obligation to pack punctuation tightly.
    // Try an airy setting before the normal pair compression; retain the
    // tighter option only if the natural ink widths cannot fit the column.
-   const loose=final?.28:.48, preferred=final?Math.max(.32,preferredRatio*.75):preferredRatio;
    const r=i===0?loose:i===1?preferred:i===2?1:requiredRatio;
    if(i===3 && (Math.abs(r-loose)<.0001 || Math.abs(r-preferred)<.0001 || Math.abs(r-1)<.0001))continue;
-   const chosen=propose(r);
-   if(chosen && (!best||chosen.badness<best.badness))best=chosen;
+   if(i>0&&(r===loose||(punctCapacity===0&&loose<=.80&&r<=.80)))continue;
+   const chosen=propose(r,scratch?.[slot]);
+   if(chosen && (!best||chosen.badness<best.badness)){
+    best=chosen;slot^=1; // the other slot may be overwritten, never the winner
+   }
   }
   return best;
+ }
+ // Apply the same non-final line quality limits during candidate search and
+ // final admission. Otherwise the unconstrained winner can be rejected even
+ // when a slightly more expensive, fully admissible path exists.
+ function acceptableLine(line,fontSize){
+  return !!line.justify && !((line.spaces??line.spaceCount)>0 &&
+   (line.wordSpacing>Math.max(6.5,(line.naturalSpace||4)*2.0)||
+    line.wordSpacing< -Math.max(1.4,(line.naturalSpace||4)*.27))) &&
+   !(Math.abs(line.cjkSpacing)>Math.max(5.5,fontSize*.28)||line.cjkSpacing<-fontSize*.026);
  }
  function fitness(line){
   if(!line.justify)return line.missing>line.goal*.2?3:1;
@@ -932,7 +1038,7 @@
   // Untouched and unreachable rows remain null, including in the worker clone.
   const dp=new Array(breaks.length).fill(null);dp[0]=[null,null,null,null];
   const live=new Uint8Array(breaks.length);live[0]=1;
-  dp[0][1]={cost:0,prev:-1,fit:1,flagged:false,target:width};
+  dp[0][1]={cost:0,prev:-1,fit:1,flagged:false};
   return {tokens,width,firstIndent,options,decomposition,breaks,prefix,dp,live,
    k:1,j:0,steps:0,slices:0,startedAt:Date.now()};
  }
@@ -951,15 +1057,16 @@
   if(!plan||!validStoredPlan(plan,tokens.length))return false;
   const decomposition=options.geometry?.decomposition||solverDecomposition(tokens),prefix=options.geometry?.prefix||summarize(tokens),breaks=decomposition.breaks;
   if(plan.breakpoints!==breaks.length||plan.nodes!==decomposition.nodes.length)return false;
-  let previous={cost:0,fit:1,flagged:false,target:width},j=0;
+  let previous={cost:0,fit:1,flagged:false},j=0;
   for(let i=0;i<plan.lines.length;i++){
    const saved=plan.lines[i],final=i===plan.lines.length-1;
    if(saved.from!==breaks[j].i)return false;
    let k=j+1;while(k<breaks.length&&breaks[k].i<saved.to)k++;
    if(k>=breaks.length||breaks[k].i!==saved.to||k-j>144||final!==(k===breaks.length-1))return false;
    const goal=width-(j===0?indent:0),m=lineMetrics(tokens,prefix,saved.from,saved.to,goal,final,options.align||'start',options.fontSize||20,options.allowTracking!==false,j===0?indent:0);
-   if(!m||!Number.isFinite(m.badness)||(!final&&m.justify&&m.ratio>3))return false;
-   const node={cost:score(previous,m,breaks[k],final),fit:fitness(m),flagged:breaks[k].flagged,hyphenStreak:breaks[k].flagged?(previous.hyphenStreak||0)+1:0,target:width,ratio:m.ratio,metrics:m};
+   if(!m||!Number.isFinite(m.badness)||(!final&&m.justify&&m.ratio>3)||
+      (!final&&options.strictQuality&&!acceptableLine(m,options.fontSize||20)))return false;
+   const node={cost:score(previous,m,breaks[k],final),fit:fitness(m),flagged:breaks[k].flagged,hyphenStreak:breaks[k].flagged?(previous.hyphenStreak||0)+1:0,ratio:m.ratio,metrics:m};
    const expected=canonicalLineRecord(tokens,saved.from,saved.to,node,final);
    if(!Object.keys(expected).every(key=>expected[key]===saved[key]))return false;
    previous=node;j=k;
@@ -1004,7 +1111,25 @@
   while(index>0){
    if(!node||node.prev<0||node.prev>=index)return null;
    ends.push(index);costs.push(node.cost);
-   index=node.prev;node=dp[index]?.[node.prevFit];
+   const fit=node.prevFit;index=node.prev;
+   if(index===0)break;
+   // Archived rows are outside the search window. Decode only the one
+   // predecessor actually visited by the chosen path.
+   const history=task.history;
+   if(history&&index<history.rows){
+    const key=index*4+fit;let slot=key;
+    // Sparse archives store only reachable states, in ascending slot order.
+    // Binary search runs only during final backtracking, never scoring.
+    if(history.slots){
+     let lo=0,hi=history.slots.length;
+     while(lo<hi){const mid=lo+Math.floor((hi-lo)/2);if(history.slots[mid]<key)lo=mid+1;else hi=mid;}
+     if(history.slots[lo]!==key)return null;
+     slot=lo;
+    }
+    const link=history.links[slot],cost=history.costs[slot];
+    if(!Number.isInteger(link)||link<0||!Number.isFinite(cost))return null;
+    node={cost,prev:Math.floor(link/4),prevFit:link%4};
+   }else node=dp[index]?.[fit];
   }
   if(ends.length<2)return null;
   return {ends:Uint32Array.from(ends.reverse()),costs:Float64Array.from(costs.reverse()),breakpoints:breaks.length,nodes:task.decomposition.nodes.length};
@@ -1016,14 +1141,15 @@
   if(!path||!(path.ends instanceof Uint32Array)||!(path.costs instanceof Float64Array)||
      path.ends.length<2||path.ends.length>4096||path.ends.length!==path.costs.length||
      path.breakpoints!==breaks.length||path.nodes!==decomposition.nodes.length)return null;
-  let previous={cost:0,fit:1,flagged:false,target:width},j=0;const lines=[];
+  let previous={cost:0,fit:1,flagged:false},j=0;const lines=[];
   for(let i=0;i<path.ends.length;i++){
    const k=path.ends[i],final=i===path.ends.length-1;
    if(k<=j||k>=breaks.length||k-j>144||final!==(k===breaks.length-1))return null;
    const from=breaks[j].i,to=breaks[k].i,goal=width-(j===0?indent:0);
    const m=lineMetrics(tokens,prefix,from,to,goal,final,options.align||'start',options.fontSize||20,options.allowTracking!==false,j===0?indent:0);
-   if(!m||!Number.isFinite(m.badness)||(!final&&m.justify&&m.ratio>3))return null;
-   const node={cost:score(previous,m,breaks[k],final),fit:fitness(m),flagged:breaks[k].flagged,hyphenStreak:breaks[k].flagged?(previous.hyphenStreak||0)+1:0,target:width,ratio:m.ratio,metrics:m};
+   if(!m||!Number.isFinite(m.badness)||(!final&&m.justify&&m.ratio>3)||
+      (!final&&options.strictQuality&&!acceptableLine(m,options.fontSize||20)))return null;
+   const node={cost:score(previous,m,breaks[k],final),fit:fitness(m),flagged:breaks[k].flagged,hyphenStreak:breaks[k].flagged?(previous.hyphenStreak||0)+1:0,ratio:m.ratio,metrics:m};
    if(node.cost!==path.costs[i])return null;
    lines.push(canonicalLineRecord(tokens,from,to,node,final));previous=node;j=k;
   }
@@ -1036,6 +1162,8 @@
   const clock=typeof performance!=='undefined'&&performance.now?()=>performance.now():()=>Date.now();
   const deadline=Number.isFinite(deadlineMs)?deadlineMs:clock()+Math.max(.5,budgetMs);
   let examined=0;
+  // Two reusable scoring records per slice; neither escapes into task.dp.
+  const scratch=[{},{}];
   const widthLimit=width*1.22+35,alignment=options.align||'start',fontSize=options.fontSize||20,allowTracking=options.allowTracking!==false;
   while(task.k<breaks.length){
    const k=task.k,b=breaks[k],final=k===breaks.length-1;
@@ -1048,13 +1176,17 @@
       (prefix.punctFixed[b.i]-prefix.punctFixed[left.i])+
       (prefix.edgeCap[b.i]-prefix.edgeCap[left.i])+
       (prefix.sh[b.i]-prefix.sh[left.i]);
-     if(rawWidth-contraction>widthLimit){task.j=-1;break;}
+     // A suffix measured in isolation may be narrower than its prefix
+     // difference. Allow the largest possible correction before pruning
+     // all earlier candidates; the raw prefix remains nondecreasing.
+     if(rawWidth-contraction-(prefix.shapeMaxShrink||0)>widthLimit){task.j=-1;break;}
     }
     if(live[j]){
      const reachable=dp[j];
      const goal=width-(j===0?firstIndent:0);
-     const line=lineMetrics(tokens,prefix,left.i,b.i,goal,final,alignment,fontSize,allowTracking,j===0?firstIndent:0,true);
-     if(line && Number.isFinite(line.badness) && (final || !line.justify || line.ratio<=3)){
+     const line=lineMetrics(tokens,prefix,left.i,b.i,goal,final,alignment,fontSize,allowTracking,j===0?firstIndent:0,true,scratch);
+     if(line && Number.isFinite(line.badness) && (final || !line.justify || line.ratio<=3) &&
+        (final||!options.strictQuality||acceptableLine(line,fontSize))){
       const nextFit=fitness(line);
       const targetRow=dp[k]||(dp[k]=[null,null,null,null]);
       const existing=targetRow[nextFit];
@@ -1066,9 +1198,16 @@
       }
       if(bestFit>=0){
        const previous=reachable[bestFit];
-       targetRow[nextFit]={cost:bestCost,prev:j,prevFit:bestFit,fit:nextFit,flagged:b.flagged,
-        hyphenStreak:b.flagged?(previous.hyphenStreak||0)+1:0,
-        target:width,ratio:line.ratio,metrics:line};live[k]=1;
+       // A target row is never used as a predecessor until k advances.
+       // Replace the fields of its provisional winner in place: earlier
+       // candidates have no references to it, and snapshots clone the row.
+       const streak=b.flagged?(previous.hyphenStreak||0)+1:0;
+       if(existing){
+        existing.cost=bestCost;existing.prev=j;existing.prevFit=bestFit;
+        existing.hyphenStreak=streak;existing.ratio=line.ratio;Object.assign(existing.metrics,line);
+       }else targetRow[nextFit]={cost:bestCost,prev:j,prevFit:bestFit,fit:nextFit,flagged:b.flagged,
+        hyphenStreak:streak,ratio:line.ratio,metrics:{...line}};
+       live[k]=1;
       }
      }
     }
@@ -1107,7 +1246,7 @@
     `const MIXED_CJK_RATIOS=${JSON.stringify(MIXED_CJK_RATIOS)};`,
     `const first=${first.toString()};`,`const last=${last.toString()};`,
     `const isZhPunctuation=${isZhPunctuation.toString()};`];
-   const code=['"use strict";',...declarations,...[fitMixedGlue,lineMetrics,fitness,score,finishWorkerPath,advanceOptimization].map(f=>f.toString()),
+   const code=['"use strict";',...declarations,...[fitMixedGlue,lineMetrics,acceptableLine,fitness,score,finishWorkerPath,advanceOptimization].map(f=>f.toString()),
     `const finishOptimization=finishWorkerPath;self.onmessage=({data:{id,task}})=>{try{task.pathOnly=true;const r=advanceOptimization(task,Infinity);const path=r.plan;self.postMessage({id,path},path?[path.ends.buffer,path.costs.buffer]:[]);}catch(e){self.postMessage({id,failed:true});}};`].join('\n');
    url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
    const w=new Worker(url);solverWorker=w;
@@ -1149,19 +1288,44 @@
   // Path-only workers need predecessor links for every row, and only the
   // score inputs for rows still in the exact 144-breakpoint search window.
   // Do not change the original local frontier, including its paint geometry.
-  const oldest=Math.max(0,task.k-144),dp=task.dp.map((row,i)=>row?row.map(node=>{
-   if(!node)return null;
-   const link={cost:node.cost,prev:node.prev,prevFit:node.prevFit};
-   if(i<oldest)return link;
-   const m=node.metrics;
-   return {...link,fit:node.fit,flagged:node.flagged,hyphenStreak:node.hyphenStreak,
-    ...(m?{metrics:{justify:m.justify,ratio:m.ratio,cjkGaps:m.cjkGaps,cjkSpacing:m.cjkSpacing,
-     spaces:m.spaces,naturalSpace:m.naturalSpace,wordSpacing:m.wordSpacing,missing:m.missing}}:{})};
-  }):null);
+  const oldest=Math.max(0,task.k-144),dp=new Array(task.dp.length).fill(null);
+  // Old rows cannot be scored again, but their links and exact cumulative
+  // costs are required for path reconstruction. Pack them into two fresh
+  // transferable buffers; never detach the local fallback frontier.
+  let history=null;
+  if(oldest>1){
+   let count=0;
+   for(let i=1;i<oldest;i++){const row=task.dp[i];if(row)for(let f=0;f<4;f++)if(row[f])count++;}
+   // Dense uses 48 bytes per row; sparse uses 16 per reachable state.
+   // Require at least 25% savings to justify the extra lookup and buffer.
+   const sparse=count*16<=oldest*48*.75,capacity=sparse?count:oldest*4;
+   history={rows:oldest,links:new Int32Array(capacity),costs:new Float64Array(capacity)};
+   if(sparse)history.slots=new Uint32Array(count);else history.links.fill(-1);
+   let next=0;
+   for(let i=1;i<oldest;i++){
+    const row=task.dp[i];if(!row)continue;
+    for(let f=0;f<4;f++){
+     const node=row[f];if(!node)continue;
+     const key=i*4+f,slot=sparse?next++:key;
+     if(sparse)history.slots[slot]=key;
+     history.links[slot]=node.prev*4+node.prevFit;history.costs[slot]=node.cost;
+    }
+   }
+  }
+  for(let i=history?oldest:0;i<=task.k&&i<task.dp.length;i++){
+   const row=task.dp[i];if(!row)continue;
+   dp[i]=row.map(node=>{
+    if(!node)return null;
+    const m=node.metrics;
+    return {cost:node.cost,prev:node.prev,prevFit:node.prevFit,fit:node.fit,flagged:node.flagged,hyphenStreak:node.hyphenStreak,
+     ...(m?{metrics:{justify:m.justify,ratio:m.ratio,cjkGaps:m.cjkGaps,cjkSpacing:m.cjkSpacing,
+      spaces:m.spaces,naturalSpace:m.naturalSpace,wordSpacing:m.wordSpacing,missing:m.missing}}:{})};
+   });
+  }
   return {tokens,width:task.width,firstIndent:task.firstIndent,
-   options:{align:task.options.align,fontSize:task.options.fontSize,allowTracking:task.options.allowTracking},
+   options:{align:task.options.align,fontSize:task.options.fontSize,allowTracking:task.options.allowTracking,strictQuality:task.options.strictQuality},
    decomposition:{nodes:{length:task.decomposition.nodes.length}},breaks:task.breaks,prefix,
-   dp,live:task.live,k:task.k,j:task.j,steps:task.steps,slices:task.slices};
+   dp,history,live:task.live,k:task.k,j:task.j,steps:task.steps,slices:task.slices};
  }
  // A single flight avoids queueing background work ahead of a foreground
  // window. If unavailable, busy, cancelled, or timed out, retain the exact
@@ -1199,7 +1363,9 @@
    };
    solverFlight={id,finish,job};signal?.addEventListener('abort',abort,{once:true});
    timeout=setTimeout(()=>closeSolverWorker(true),2500);
-   try{w.postMessage({id,task:snapshot});}catch(e){closeSolverWorker(true);}
+   const transfer=snapshot.history?[snapshot.history.links.buffer,snapshot.history.costs.buffer]:[];
+   if(snapshot.history?.slots)transfer.push(snapshot.history.slots.buffer);
+   try{w.postMessage({id,task:snapshot},transfer);}catch(e){closeSolverWorker(true);}
   });
  }
  function optimize(tokens,width,firstIndent=0,options={}){
@@ -1329,6 +1495,7 @@
    const node=p.firstChild,text=node.nodeValue;
    if(!text)return {text:'',runs:[]};
    const cs=fresh?.cs||win.getComputedStyle(p);
+   if(!opticalInkFont(cs))return {text:'',runs:[]};
    return {text,runs:[{node,type:'text',start:0,end:text.length,
     font:`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`,
     fontSize:parseFloat(cs.fontSize)||20,
@@ -1336,7 +1503,7 @@
     wordSpacing:parseFloat(cs.wordSpacing)||0,
     kerning:cs.fontKerning||'auto',display:cs.display,width:0}]};
   }
-  const runs=[];let all='';
+  const runs=[];let all='',unsupported=false;
   const styleMemo=new WeakMap();
   const append=(node,type)=>{
    const target=(type==='math'||type==='note'||type==='code')?node:node.parentElement;
@@ -1348,16 +1515,24 @@
     // Sibling runs share these scalar values within this read-only walk.
     style={font:`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`,
      fontSize:parseFloat(cs.fontSize)||20,letterSpacing:parseFloat(cs.letterSpacing)||0,
-     wordSpacing:parseFloat(cs.wordSpacing)||0,kerning:cs.fontKerning||'auto',display:cs.display};
+     wordSpacing:parseFloat(cs.wordSpacing)||0,kerning:cs.fontKerning||'auto',display:cs.display,supported:!!opticalInkFont(cs)};
     styleMemo.set(target,style);
    }
+   if(type==='text'&&!style.supported){unsupported=true;return;}
    const start=all.length;all+=content;
-   runs.push({node,type,start,end:all.length,font:style.font,fontSize:style.fontSize,
+   const previous=runs[runs.length-1];
+   // Adjacent text siblings under one parent are one shaping context in
+   // normal inline layout. Keep the original runs for cloning, but mark
+   // this exact boundary for joined Canvas measurement within a token.
+   const joinPrevious=type==='text'&&previous?.type==='text'&&
+    previous.node.nextSibling===node&&previous.node.parentElement===target;
+   runs.push({node,type,start,end:all.length,font:style.font,fontSize:style.fontSize,joinPrevious,
     letterSpacing:style.letterSpacing,wordSpacing:style.wordSpacing,
     kerning:style.kerning,display:style.display,width:(type==='math'||type==='note'||type==='code')?node.getBoundingClientRect().width:0});
   };
   const visit=(element)=>{
    for(const child of element.childNodes){
+    if(unsupported)return;
     if(child.nodeType===3)append(child,'text');
     else if(child.nodeType===1){
      if(child.localName==='math')append(child,'math');
@@ -1368,13 +1543,21 @@
    }
   };
   visit(p);
-  return {text:all,runs};
+  return unsupported?{text:'',runs:[]}:{text:all,runs};
  }
  function makeMeasurer(doc,runs){
   let metricsCache=metricsCacheByDoc.get(doc);
   if(!metricsCache){metricsCache=new MetricCache(METRIC_WIDTH_ENTRIES,METRIC_WIDTH_BYTES,96);metricsCacheByDoc.set(doc,metricsCache);}
   let inkMetricsCache=inkMetricsCacheByDoc.get(doc);
   if(!inkMetricsCache){inkMetricsCache=new MetricCache(METRIC_INK_ENTRIES,METRIC_INK_BYTES,160);inkMetricsCacheByDoc.set(doc,inkMetricsCache);}
+  let discretionaryShapes=discretionaryShapesByDoc.get(doc);
+  if(!discretionaryShapes){
+   discretionaryShapes=new BoundedReusableCache(MAX_DISCRETIONARY_SHAPES,MAX_DISCRETIONARY_SHAPE_BYTES,
+    (key,value)=>2*key.length+160+(value.prefix?.byteLength||0)+
+     (value.corrections?.reduce((bytes,row)=>bytes+(row?.byteLength||0)+24,0)||0));
+   discretionaryShapes.hits=0;discretionaryShapes.misses=0;
+   discretionaryShapesByDoc.set(doc,discretionaryShapes);
+  }
   let ctx=measureContexts.get(doc);
   if(!ctx){
    // OffscreenCanvas does not insert even a detached element into the DOM.
@@ -1383,7 +1566,21 @@
    if(ctx)measureContexts.set(doc,ctx);
   }
   if(!ctx)return null;
-  let lastFont='',lastKerning='';
+  let lastFont='',lastKerning='',failed=false;
+  // Share the paint proof's binding check with the actual solver. A failed
+  // assignment must never seed a width or ink cache under a different font.
+  const readMetrics=(text,run)=>{
+   if(failed)return null;
+   try{
+    if(lastFont!==run.font||lastKerning!==run.kerning){
+     if(!bindOpticalInkFont(ctx,run.font,run.kerning)){failed=true;return null;}
+     lastFont=run.font;lastKerning=run.kerning;
+    }
+    const m=ctx.measureText(text);
+    if(!Number.isFinite(m.width)||m.width<0){failed=true;return null;}
+    return m;
+   }catch{failed=true;return null;}
+  };
   // When measurement resumes after an idle yield, another paragraph may
   // have used this document's Canvas context. Force font/kerning rebind on
   // each slice, even if this measurer remembers the previous run's font.
@@ -1401,10 +1598,14 @@
   const single=runs.length===1?prefixesFor(runs[0]):null;
   const inkKeyFor=(run,letter)=>(single||prefixesFor(run)).ink+letter;
   const rememberInk=(key,m,run)=>{
-   if(!Number.isFinite(m.actualBoundingBoxRight)||!Number.isFinite(m.actualBoundingBoxLeft))return null;
    const advance=m.width;
-   const ink={advance,left:Math.max(0,Math.min(advance,-m.actualBoundingBoxLeft)),
-    right:Math.max(0,Math.min(advance,advance-m.actualBoundingBoxRight)),fontSize:run.fontSize||20};
+   if(!Number.isFinite(advance)||advance<0||!Number.isFinite(m.actualBoundingBoxRight)||!Number.isFinite(m.actualBoundingBoxLeft))return null;
+   // Canvas bounds can extend beyond the glyph advance (e.g. italic Han
+   // or a proportional quotation mark). Keep those negative side bearings:
+   // an overhang consumes the neighbouring glyph's empty bearing. Clamping
+   // both sides to zero would overstate the safe pair contraction.
+   const ink={advance,left:Math.min(advance,-m.actualBoundingBoxLeft),
+    right:Math.min(advance,advance-m.actualBoundingBoxRight),fontSize:run.fontSize||20};
    inkMetricsCache.set(key,ink);return ink;
   };
   const measure=(t,run)=>{
@@ -1416,49 +1617,135 @@
    let raw;
    if(priorInk)raw=priorInk.advance;
    else{
-    if(lastFont!==run.font){ctx.font=run.font;lastFont=run.font;}
-    if(lastKerning!==run.kerning){try{ctx.fontKerning=run.kerning}catch{}lastKerning=run.kerning;}
-    const m=ctx.measureText(t);raw=m.width;
+    const m=readMetrics(t,run);if(!m)return NaN;raw=m.width;
     if(inkKey&&isZhPunctuation(t))rememberInk(inkKey,m,run);
    }
    const result=Math.max(0,raw + (run.letterSpacing?run.letterSpacing*Math.max(0,glyphLength(t)-1):0)
     +(run.wordSpacing && t.includes(' ')?run.wordSpacing*(t.match(/ /g)||[]).length:0));
+   if(!Number.isFinite(result)){failed=true;return NaN;}
    metricsCache.set(key,result);return result;
   };
-  let cursor=0;
+  let cursor=0,probeCursor=0;
+  const runAt=offset=>{
+   const last=runs.length-1;
+   const matches=i=>i>=0&&i<=last&&(i===0||runs[i-1].end<=offset)&&(i===last||runs[i].end>offset);
+   if(matches(probeCursor))return runs[probeCursor];
+   if(matches(cursor)){probeCursor=cursor;return runs[cursor];}
+   if(matches(probeCursor+1))return runs[++probeCursor];
+   if(matches(cursor+1)){probeCursor=cursor+1;return runs[probeCursor];}
+   if(matches(probeCursor-1))return runs[--probeCursor];
+   let lo=0,hi=runs.length;
+   if(hi>1)while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
+   probeCursor=Math.min(lo,last);return runs[probeCursor];
+  };
   const get=(start,end,collapsedSpace=false)=>{
+   // The ordinary token walk is forward-only. A caller probing a previous
+   // offset must nevertheless not silently measure the wrong run.
+   if(cursor>0&&start<runs[cursor].start){
+    runAt(start);cursor=probeCursor;
+   }
    while(cursor<runs.length-1 && runs[cursor].end<=start)cursor++;
    if(collapsedSpace)return measure(' ',runs[cursor]);
    let at=start,idx=cursor,width=0;
    while(at<end&&idx<runs.length){
-    const r=runs[idx],until=Math.min(end,r.end);
-    if(until>at)width+=(r.type==='math'||r.type==='note'||r.type==='code') ? r.width : measure(r.node.nodeValue.slice(Math.max(0,at-r.start),until-r.start),r);
+    const r=runs[idx];let until=Math.min(end,r.end);
+    if(until>at){
+     if(r.type==='math'||r.type==='note'||r.type==='code')width+=r.width;
+     else{
+      let segment=r.node.nodeValue.slice(Math.max(0,at-r.start),until-r.start);
+      // Do not insert artificial shaping/letter-spacing breaks merely
+      // because an EPUB parser split one parent's text into siblings.
+      // Never cross an element, atom, token end or differing style.
+      while(until<end&&idx+1<runs.length){
+       const next=runs[idx+1];
+       if(!next.joinPrevious||next.type!=='text'||next.start!==until||
+          next.font!==r.font||next.kerning!==r.kerning||
+          next.letterSpacing!==r.letterSpacing||next.wordSpacing!==r.wordSpacing)break;
+       until=Math.min(end,next.end);segment+=next.node.nodeValue.slice(0,until-next.start);idx++;
+      }
+      width+=measure(segment,r);
+     }
+    }
     at=until;idx++;
    }
    return width;
   };
   get.reset=reset;
+  get.failed=()=>failed;
+  get.runAt=runAt;
+  get.discretionaryShapes=discretionaryShapes;
+  // Repeated discretionary words need the same triangular shape table.
+  // Only cache words wholly inside a single text run; a styled or atomic
+  // boundary can affect shaping even when the visible text is identical.
+  get.discretionaryKey=(tokens,first,count)=>{
+   const start=tokens[first].start,end=tokens[first+count-1].end,run=runAt(start);
+   if(run?.type!=='text'||start<run.start||end>run.end)return null;
+   const word=run.node.nodeValue.slice(start-run.start,end-run.start);
+   const ends=[];for(let i=0;i<count;i++)ends.push(tokens[first+i].end-start);
+   const key=JSON.stringify([run.font,run.kerning,run.letterSpacing,run.wordSpacing,word,ends]);
+   return key.length<=1024?key:null;
+  };
   get.ink=(offset,letter)=>{
-   let lo=0,hi=runs.length;
-   if(hi>1)while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
-   const run=runs[Math.min(lo,runs.length-1)];
+   const run=runAt(offset);
    if(run?.type!=='text')return null;
    const inkKey=inkKeyFor(run,letter);
-   if(inkMetricsCache.has(inkKey))return inkMetricsCache.get(inkKey);
-   if(lastFont!==run.font){ctx.font=run.font;lastFont=run.font;}
-   if(lastKerning!==run.kerning){try{ctx.fontKerning=run.kerning}catch{}lastKerning=run.kerning;}
+   const cachedInk=inkMetricsCache.get(inkKey);if(cachedInk!==undefined)return cachedInk;
    // Preserve the signed left bound and original finite-metrics guard.
-   return rememberInk(inkKey,ctx.measureText(letter),run);
+   const m=readMetrics(letter,run);return m?rememberInk(inkKey,m,run):null;
   };
   get.glyph=(offset,letter)=>{
    // Thousands of hyphenation and punctuation measurements may occur in
    // heavily marked-up books. Resolve the styled run in O(log n), with no
    // repeated linear scan of all emphasized/linked fragments.
-   let lo=0,hi=runs.length;
-   if(hi>1)while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
-   return measure(letter,runs[Math.min(lo,runs.length-1)]);
+   return measure(letter,runAt(offset));
   };
   return get;
+ }
+ // One small triangular table per discretionary word. Prefix increments
+ // are nonnegative and sum to the full shaped word; each interior start
+ // stores only the correction needed for its possible line endings.
+ function measureDiscretionaryWord(tokens,firstIndex,measure){
+  const count=tokens[firstIndex]?.shapeCount;
+  if(!Number.isInteger(count)||count<2||count>12||firstIndex+count>tokens.length)return false;
+  if(measure.failed())return false;
+  const key=measure.discretionaryKey?.(tokens,firstIndex,count)??null;
+  const shapeCache=key===null?null:measure.discretionaryShapes;
+  const cached=shapeCache?.get(key)||null;
+  if(shapeCache){if(cached)shapeCache.hits++;else shapeCache.misses++;}
+  if(cached){
+   // Immutable tables are shared across paragraphs in this EPUB document.
+   // BoundedReusableCache.get already refreshes their LRU position.
+   for(let i=0;i<count;i++){
+    const token=tokens[firstIndex+i];
+    token.shapeAdvance=cached.prefix[i+1]-cached.prefix[i];
+    token.shapeCorrection=cached.corrections[i]||null;
+   }
+   return true;
+  }
+  const prefix=new Float64Array(count+1),corrections=new Array(count);
+  for(let j=1;j<=count;j++){
+   const width=measure(tokens[firstIndex].start,tokens[firstIndex+j-1].end);
+   if(!Number.isFinite(width)||width<prefix[j-1])return false;
+   prefix[j]=width;
+  }
+  for(let i=1;i<count;i++){
+   const row=new Float64Array(count-i);let nonzero=false;
+   for(let j=i+1;j<=count;j++){
+    const width=measure(tokens[firstIndex+i].start,tokens[firstIndex+j-1].end);
+    if(!Number.isFinite(width)||width<0)return false;
+    const delta=width-(prefix[j]-prefix[i]);row[j-i-1]=delta;
+    if(delta!==0)nonzero=true;
+   }
+   if(nonzero)corrections[i]=row;
+  }
+  for(let i=0;i<count;i++){
+   const token=tokens[firstIndex+i];
+   token.shapeAdvance=prefix[i+1]-prefix[i];
+   token.shapeCorrection=corrections[i]||null;
+  }
+  if(measure.failed())return false;
+  if(key!==null)shapeCache?.set(key,{prefix,corrections});
+  return true;
  }
  function populateWidths(tokens,text,runs,doc,autoSpace=false,language='',startToken=0,endToken=tokens.length,session=null){
   const measure=session?.measure||makeMeasurer(doc,runs);if(!measure)return false;
@@ -1471,23 +1758,22 @@
   const chinesePunctuation=session?session.chinesePunctuation:
    !/^(?:ja|ko)(?:[-_]|$)/i.test(language) &&
    (/^zh(?:[-_]|$)/i.test(language)||/\p{Script=Han}/u.test(text));
-  let activeFontRun=0;
-  if(startToken>0&&startToken<tokens.length){
-   let lo=0,hi=runs.length-1;
-   const start=tokens[startToken].start;
-   while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=start)lo=mid+1;else hi=mid;}
-   activeFontRun=lo;
-  }
   // Each token's Canvas/ink geometry depends only on its run and immediate
   // neighbour, so measuring [startToken,endToken) is identical to the full
   // pass. This lets idle refinement yield *before* the DP stage as well.
   for(let i=startToken;i<Math.min(endToken,tokens.length);i++){
+   if(measure.failed())return false;
    const t=tokens[i];
-   while(activeFontRun<runs.length-1 && runs[activeFontRun].end<=t.start)activeFontRun++;
    // A source sequence of spaces/tabs/newlines is one rendered space in
    // white-space:normal, not the sum of its original character advances.
-   t.width=measure(t.start,t.end,t.kind==='space' && /^[ \t\n\r\f]+$/u.test(t.text));
+   if(t.shapeCount){
+    if(t.shapeIndex===0||!Number.isFinite(t.shapeAdvance)){
+     if(!measureDiscretionaryWord(tokens,i-t.shapeIndex,measure))return false;
+    }
+    t.width=t.shapeAdvance;
+   }else t.width=measure(t.start,t.end,t.kind==='space' && /^[ \t\n\r\f]+$/u.test(t.text));
    if(t.hyphenBreak){t.hyphenWidth=measure.glyph(t.end-1,'‐');}
+   if(measure.failed())return false;
    // Only source text may protrude. Inline math/code/noterefs are opaque boxes.
    // A chosen line-ending punctuation is wrapped *once* at rendering time;
    // Canvas supplies the width discount already here, without DOM reads.
@@ -1576,9 +1862,9 @@
    // Range geometry but absent from Canvas per-token advances. The older
    // 1/4-em estimate systematically over-counted mixed-script line widths.
    if(autoSpace && t.kind!=='space' && next.kind!=='space' &&
-      ((HAN.test(last(t.text)) && /^[A-Za-z0-9]/u.test(first(next.text))) ||
-       (/^[A-Za-z0-9]$/u.test(last(t.text)) && HAN.test(first(next.text))))){
-    t.afterAuto=(runs[activeFontRun]?.fontSize||fontSize)*.125;
+      (((HAN.test(last(t.text)) || HAN_VARIANT.test(t.text)) && autoLatinEdge(next.text,true)) ||
+       (HAN.test(first(next.text)) && autoLatinEdge(t.text,false)))){
+    t.afterAuto=(measure.runAt(t.start)?.fontSize||fontSize)*.125;
    }
    if(isIdeographToken(t) && isIdeographToken(next) && breakAfter(t,next)?.kind==='ideographic'){
     // Full-width CJK glyphs have no natural inter-ideograph glue. Only add
@@ -1588,7 +1874,7 @@
     t.afterShrink=fontSize*.025;
    }
   }
-  return true;
+  return !measure.failed();
  }
  // The initial Canvas measurement of a long paragraph used to run as one
  // uninterrupted task even after v95.21 made its DP phase cooperative.
@@ -1629,6 +1915,15 @@
  // ends in one of its text nodes. That silently changes Latin words from the
  // English font to the Chinese fallback! Clone the exact *ancestor chain*
  // for each text run instead, joining adjacent runs with common ancestors.
+ // Apply identical priority during creation, retargeting and overflow repair.
+ function setGlueSpacing(node,spacing){
+  node.style.setProperty('width',Math.max(0,spacing).toFixed(4)+'px','important');
+  node.style.setProperty('margin-inline-start',Math.min(0,spacing).toFixed(4)+'px','important');
+ }
+ function setTrackSpacing(node,spacing){
+  node.style.setProperty('letter-spacing',spacing.toFixed(4)+'px','important');
+  node.style.setProperty('margin-inline-end','0px','important');
+ }
  function cloneInlineRange(doc,p,runs,start,end,gaps=[]){
   const fragment=doc.createDocumentFragment();
   // Plain, directly owned text needs neither ancestor reconstruction nor
@@ -1653,8 +1948,8 @@
    const spacer=doc.createElement('span');
    spacer.className=gap.kind==='punct'?'folio-kp-punct-kern':gap.kind==='edge'?'folio-kp-punct-kern folio-kp-bracket-edge':'folio-kp-ideograph-glue';
    spacer.setAttribute('aria-hidden','true');
-   spacer.style.width=Math.max(0,gap.width).toFixed(4)+'px';
-   if(gap.width<0)spacer.style.marginInlineStart=gap.width.toFixed(4)+'px';
+   // Synthetic glue geometry belongs to the solver, not publisher span CSS.
+   setGlueSpacing(spacer,gap.width);
    (copyStack.at(-1)||fragment).appendChild(spacer);
    gapIndex++;
   };
@@ -1719,7 +2014,11 @@
        (boundary===local||IDEOGRAPH.test(source[boundary]))){
       count++;boundary++;idx++;
      }
-     if(count>=3 && Math.abs(run.letterSpacing||0)<.001){
+     // The final BMP base can still be followed by a combining mark or
+     // variation selector. Do not split that grapheme into separate nodes.
+     const suffix=source.codePointAt(boundary);
+     if(count>=3 && Math.abs(run.letterSpacing||0)<.001 &&
+        (suffix===undefined||!/[\p{M}\u200d]/u.test(String.fromCodePoint(suffix)))){
       const begin=local-1;
       if(begin>at)target.appendChild(doc.createTextNode(source.slice(at,begin)));
       const cluster=doc.createElement('span');cluster.className='folio-kp-cjk-track';
@@ -1729,7 +2028,7 @@
       // Track only the first N-1 glyphs, letting their *last* spacing form
       // the genuine gap before an ordinary final glyph. Same visual positions
       // and N-1 elastic spaces, but no phantom terminal overflow or repair.
-      cluster.style.letterSpacing=width.toFixed(4)+'px';
+      setTrackSpacing(cluster,width);
       cluster.textContent=source.slice(begin,boundary-1);
       target.appendChild(cluster);
       target.appendChild(doc.createTextNode(source.slice(boundary-1,boundary)));
@@ -1786,18 +2085,49 @@
    const put=expected?(value)=>{
     if(cursor>=expected.length||value!==expected[cursor++])throw Error('CSS environment changed');
    }:(value)=>{if(typeof value==='string'){chars+=value.length;if(chars>1048576)throw Error('CSS environment too large');}records.push(value);};
+   const win=doc.defaultView;if(!win)throw Error('missing layout viewport');
+   // CSSOM text and viewport dimensions do not describe the active state of
+   // queries such as prefers-color-scheme, reduced-motion or forced-colors.
+   // Check each distinct query once per synchronous witness, including nested
+   // grouping rules and import/stylesheet media. No listeners or long-lived
+   // MediaQueryList cache are needed; a changed match aborts the transaction.
+   const mediaMatches=new Map();
+   const media=(list)=>{
+    const query=list?.mediaText||'';put(query);
+    if(!query)return;
+    if(!mediaMatches.has(query))mediaMatches.set(query,win.matchMedia(query).matches);
+    put(mediaMatches.get(query));
+   };
+   const visitRules=(rules,sheetDepth,groupDepth=0)=>{
+    if(groupDepth>32)throw Error('CSS groups too deep');
+    put(rules.length);
+    for(const rule of rules){
+     if(++ruleCount>2048)throw Error('too many CSS rules');
+     // Outer cssText already includes nested rule text. Only walk the nested
+     // lists for their structure and conditional state, avoiding duplication.
+     if(!groupDepth)put(rule.cssText);
+     media(rule.media);
+     if(rule.type===3){put(rule.styleSheet);visit(rule.styleSheet,sheetDepth+1);}
+     else if(rule.cssRules)visitRules(rule.cssRules,sheetDepth,groupDepth+1);
+    }
+   };
    const visit=(sheet,depth=0)=>{
     if(!sheet||depth>8||seen.has(sheet))throw Error('unknown CSS import graph');
     seen.add(sheet);if(++sheetCount>64)throw Error('too many stylesheets');
-    put(sheet);put(!!sheet.disabled);put(sheet.media?.mediaText||'');
-    const rules=sheet.cssRules;put(rules.length);
-    for(const rule of rules){
-     if(++ruleCount>2048)throw Error('too many CSS rules');
-     put(rule.cssText);
-     if(rule.type===3){put(rule.styleSheet);visit(rule.styleSheet,depth+1);}
-    }
+    put(sheet);put(!!sheet.disabled);media(sheet.media);
+    visitRules(sheet.cssRules,depth);
     seen.delete(sheet);
    };
+   // An iframe can resize without a mutation inside its document or a
+   // change to CSSOM text. Media queries and viewport units then invalidate
+   // detached measurements. Include the layout viewport in the witness.
+   put(win.innerWidth);put(win.innerHeight);put(win.devicePixelRatio);
+   // Focus and focus-visible may change computed typography without a DOM
+   // mutation, CSSOM edit or viewport change. Read the focused element and
+   // its pseudo-class state rather than searching the entire source tree.
+   const focused=doc.activeElement;
+   put(focused);put(doc.hasFocus());
+   put(!!focused?.matches(':focus'));put(!!focused?.matches(':focus-visible'));
    const sheets=doc.styleSheets,adopted=doc.adoptedStyleSheets;
    put(sheets.length);for(const sheet of sheets)visit(sheet);
    put(adopted?.length||0);if(adopted)for(const sheet of adopted)visit(sheet);
@@ -1815,7 +2145,15 @@
   if(solverFlight?.job===job)closeSolverWorker();
   job.sourceObserver?.disconnect();job.sourceObserver=null;
   if(job.fontObserver){for(const name of ['loading','loadingdone','loadingerror'])job.fontSet?.removeEventListener(name,job.fontObserver);}
-  job.fontObserver=null;job.fontSet=null;job.environment=null;
+  job.fontObserver=null;job.fontSet=null;job.environment=null;job.sourceInspect=null;
+ }
+ // Clear the active reference before stopping a worker: its finish callback
+ // must observe that this job is stale, including same-preparation resizes.
+ function discardRefinement(state){
+  const job=state.refinement;if(!job)return;
+  state.refinement=null;closeAtomicGuard(job);
+  job.remaining=[];job.cursor=0;job.results=[];
+  job.pendingOptimization=null;job.lookahead=null;
  }
  function startAtomicGuard(doc,job){
   const Observer=doc.defaultView?.MutationObserver;
@@ -1859,7 +2197,7 @@
   // The live DOM has not been changed by this transaction. Drop its entire
   // detached result and cached measurements, not merely the changed block.
   invalidate(doc);
-  if(state.stats){state.stats.progressiveRemaining=0;state.stats.progressivePrepared=0;state.stats.atomicSourceChanged=true;}
+  if(state.stats){state.stats.progressiveRemaining=0;state.stats.progressivePrepared=0;state.stats.atomicSourceChanged=true;state.stats.readingWindowPending=false;}
   return false;
  }
  function restore(doc,anchor,discard=null){
@@ -1879,7 +2217,7 @@
    p.removeAttribute('data-folio-kp');
    p.style.removeProperty('--folio-kp-indent');
   }
-  closeAtomicGuard(state.refinement);state.entries.clear();state.deferredPending=[];state.refinement=null;state.key='';state.invalid=true;if(state.stats)state.stats.progressiveReady=false;
+  discardRefinement(state);state.entries.clear();state.deferredPending=[];state.key='';state.invalid=true;if(state.stats){state.stats.progressiveReady=false;state.stats.readingWindowPending=false;}
   return memory?restoreAnchor(memory)||anchor:anchor;
  }
  // The measurement window owns the discarded nodes and its immutable source
@@ -1903,6 +2241,24 @@
  function restoreMeasurementOverlap(doc,discard){
   if(!Array.isArray(discard)||discard.some(p=>p?.ownerDocument!==doc))throw Error('invalid measurement discard');
   restore(doc,null,new Set(discard));
+ }
+ // CSS family strings can contain commas, semicolons and literal pipes.
+ // Structured fields avoid ambiguous concatenation and include the scalar
+ // font size and atomic display mode used by the solver and eligibility.
+ function measuredRunSignature(language,runs){
+  return JSON.stringify([language,runs.map(r=>[r.start,r.end,r.font,r.fontSize,
+   r.letterSpacing,r.wordSpacing,r.kerning,r.type,r.display,r.width,!!r.joinPrevious])]);
+ }
+ function solverContinuationMatches(pending,current){
+  const input=pending?.kind==='solver'?pending.input:null;
+  return !!(input&&input.preparationKey===current.preparationKey&&
+   input.width===current.width&&input.optimizeWidth===current.optimizeWidth&&input.indent===current.indent&&
+   input.autoSpace===current.autoSpace&&input.signature===current.signature&&input.text===current.text&&
+   input.tokens===current.tokens&&input.geometry===current.geometry&&pending.task?.tokens===current.tokens);
+ }
+ function canonicalPlanKey(current,alignment){
+  return JSON.stringify([current.preparationKey,current.optimizeWidth,current.indent,alignment,
+   current.autoSpace,current.signature,current.text,"strict-quality-punct-hyphen-v7"]);
  }
  function prepareMeasuredParagraph(p,doc,preparationKey,autoSpace,sourceRoot=null,cooperative=null,liveText=p.textContent,fresh=null){
   const measuredParagraphCache=paragraphCachesForNode(p,doc).measured;
@@ -1947,12 +2303,11 @@
   // kerning, and atomic MathML/code/noteref dimensions. Key *all* of them.
   // A chapter-specific document cache is essential because EPUBs may embed
   // unrelated fonts with the same CSS family string.
-  const signature=language+'|'+runs.map(r=>r.start+','+r.end+','+r.font+','+
-   r.letterSpacing+','+r.wordSpacing+','+r.kerning+','+
-   (r.type!=='text'?r.type+':'+r.width:'')).join(';');
+  const signature=measuredRunSignature(language,runs);
   let templates=measuredTemplatesByDoc.get(doc);
   if(!templates){templates=new BoundedReusableCache(MAX_MEASURED_TEMPLATES,
-   MAX_TEMPLATE_CACHE_BYTES,(k,v)=>2*k.length+280*(v.tokens?.length||0)+256);
+   MAX_TEMPLATE_CACHE_BYTES,(k,v)=>2*k.length+280*(v.tokens?.length||0)+256+
+    (v.tokens||[]).reduce((bytes,t)=>bytes+(t.shapeCorrection?.byteLength||0)+(t.shapeCount?24:0),0));
    measuredTemplatesByDoc.set(doc,templates);}
   const templateKey=text.length<=MAX_MEASURED_TEMPLATE_CHARS?
    JSON.stringify([preparationKey,autoSpace,signature,!!hyphenator?.points,text]):null;
@@ -2040,6 +2395,21 @@
   }
   return false;
  }
+ // The discretionary glyph is measured as a standalone glyph in the run
+ // ending at the breakpoint. Render that same font even if the last word
+ // is inside an emphasized/linked span rather than the paragraph font.
+ function discretionaryHyphenRun(runs,end){
+  if(!Number.isInteger(end)||end<=0)return null;
+  const offset=end-1;let lo=0,hi=runs.length;
+  while(lo<hi){const mid=(lo+hi)>>1;if(runs[mid].end<=offset)lo=mid+1;else hi=mid;}
+  const run=runs[lo];return run?.type==='text'&&run.start<=offset&&offset<run.end?run:null;
+ }
+ function setDiscretionaryHyphen(line,runs,end){
+  const run=discretionaryHyphenRun(runs,end);if(!run)return false;
+  line.style.setProperty('--folio-kp-hyphen-font',run.font,'important');
+  line.style.setProperty('--folio-kp-hyphen-kerning',run.kerning,'important');
+  line.classList.add('folio-kp-hyphenated');return true;
+ }
  function fitParagraph(p,available,doc,preparationKey,previous=null,cooperative=null,initialPass=false,fresh=null){
   const win=doc.defaultView,style=paragraphCachesForNode(p,doc).eligible.get(p)?.measure;
   // The reader spread and a publisher's inner text container do NOT always
@@ -2112,22 +2482,9 @@
   // canonical plan key. Keep checking live width and source preparation;
   // reuse the key only if every input (including geometry identity) agrees.
   const pending=cooperative?.pending;
-  const input=pending?.kind==='solver'?pending.input:null;
   const autoSpace=!!style?.autoSpace;
-  const sameInput=!!(input&&input.preparationKey===preparationKey&&
-   input.width===width&&input.optimizeWidth===optimizeWidth&&input.indent===indent&&
-   input.autoSpace===autoSpace&&input.signature===runSignature&&input.text===text&&
-   input.tokens===measuredTokens&&input.geometry===geometry&&pending.task?.tokens===measuredTokens);
-  const planKey=sameInput?pending.key:JSON.stringify([preparationKey,optimizeWidth,indent,alignment,
-   autoSpace,runSignature,text]);
-  // The token width bound was already verified before this frontier began.
-  // Do not infer this from a key alone: new measurements require a new scan.
-  const solverInput=()=>sameInput?input:{preparationKey,width,optimizeWidth,indent,autoSpace,
-   signature:runSignature,text,tokens:measuredTokens,geometry};
-  let planCache=planCachesByDoc.get(doc);
-  if(!planCache){planCache=new BoundedPlanCache();planCachesByDoc.set(doc,planCache);}
   const solverOptions={align:alignment,fontSize:runs[0]?.fontSize||20,
-   allowTracking:!hasInlineMath,geometry};
+   allowTracking:!hasInlineMath,geometry,strictQuality:true};
   let stabilized=false;
   let choice=null;
   // Stable single-pixel reflow is solved algebraically from existing line
@@ -2137,12 +2494,21 @@
    if(stable){choice={best:stable,baseline:null};stabilized=true;}
   }
   if(!choice){
+   // Successful algebraic refits never touch a plan cache. Delay the full
+   // paragraph key, cache allocation and continuation check until needed.
+   const current={preparationKey,width,optimizeWidth,indent,autoSpace,
+    signature:runSignature,text,tokens:measuredTokens,geometry};
+   const sameInput=solverContinuationMatches(pending,current);
+   const planKey=sameInput?pending.key:canonicalPlanKey(current,alignment);
+   const solverInput=()=>sameInput?pending.input:current;
+   let planCache=planCachesByDoc.get(doc);
+   if(!planCache){planCache=new BoundedPlanCache();planCachesByDoc.set(doc,planCache);}
    choice=planCache.get(planKey);
    if(choice===undefined){
     const tokens=measuredTokens;
     // Do not serialize on ordinary local-cache hits or repeatedly probe
     // the exchange on every cooperative slice of the same active solver.
-    const resumed=pending?.kind==='solver'&&pending.key===planKey&&pending.task?.tokens===tokens;
+    const resumed=sameInput;
     const saved=resumed?pending.witness:null;
     const witness=resumed?(saved&&saved.scope===planExchangesByDoc.get(doc)&&
      !saved.scope.closed&&doc.fonts?.status==='loaded'?saved:null):exchangeKey(doc,planKey,tokens,solverOptions);
@@ -2198,12 +2564,8 @@
   // An optimized paragraph must never contain mid-paragraph ragged lines.
   // If its natural glue cannot be fitted attractively, Chromium's native
   // justified layout is preferable to isolated words and large rivers.
-  const poorLine=choice.best.lines.some((line,i,lines)=>i<lines.length-1&&(
-   !line.justify ||
-   (line.spaceCount>0 && (line.wordSpacing>Math.max(6.5,(line.naturalSpace||4)*2.0) ||
-     line.wordSpacing< -Math.max(1.4,(line.naturalSpace||4)*.27))) ||
-   (Math.abs(line.cjkSpacing)>Math.max(5.5,(runs[0]?.fontSize||20)*.28) ||
-    line.cjkSpacing<-(runs[0]?.fontSize||20)*.026)));
+  const poorLine=choice.best.lines.some((line,i,lines)=>i<lines.length-1&&
+   !acceptableLine(line,runs[0]?.fontSize||20));
   if(poorLine)return null;
   // Cached solver plans are canonical, uncalibrated layout data. Each
   // rendering must own its mutable optimizedLines: validate() repairs CJK
@@ -2212,12 +2574,16 @@
   // Treat a paragraph's line layout as immutable data. Do not reconstruct
   // existing line DOM when this fingerprint is unchanged. This is the crucial
   // DOM-last optimization; resizing may leave most paragraphs untouched.
-  const lineSignatures=choice.best.lines.map(l=>[
+  const hyphenStyles=choice.best.lines.map(l=>l.hyphenate?discretionaryHyphenRun(runs,l.end):null);
+  if(choice.best.lines.some((l,i)=>l.hyphenate&&!hyphenStyles[i]))return null;
+  const lineSignatures=choice.best.lines.map((l,i)=>JSON.stringify([
    l.start,l.end,l.hyphenate?1:0,l.justify?1:0,
-   l.wordSpacing.toFixed(3),l.cjkSpacing.toFixed(3),l.tracking.toFixed(4),Number(l.opticalEnd||0).toFixed(3),Number(l.paintShift||0).toFixed(3),Number(l.punctStart||0).toFixed(3),Number(l.punctRatio||0).toFixed(3),Number(l.bracketRatio||0).toFixed(3)
-  ].join(':'));
-  const layoutSignature=lineSignatures.join('|');
-  const lineLayout=choice.best.lines.map(l=>({start:l.start,end:l.end,
+   l.wordSpacing.toFixed(3),l.cjkSpacing.toFixed(3),l.tracking.toFixed(4),Number(l.opticalEnd||0).toFixed(3),Number(l.paintShift||0).toFixed(3),Number(l.punctStart||0).toFixed(3),Number(l.punctRatio||0).toFixed(3),Number(l.bracketRatio||0).toFixed(3),
+   hyphenStyles[i]?.font||'',hyphenStyles[i]?.kerning||''
+  ]));
+  const layoutSignature=JSON.stringify(lineSignatures);
+  const lineLayout=choice.best.lines.map((l,i)=>({start:l.start,end:l.end,
+   hyphenFont:hyphenStyles[i]?.font||'',hyphenKerning:hyphenStyles[i]?.kerning||'',
    hyphenate:l.hyphenate,justify:l.justify,justifyMode:l.justifyMode,
    wordSpacing:l.wordSpacing,cjkSpacing:l.cjkSpacing,tracking:l.tracking,opticalEnd:l.opticalEnd||0,paintShift:l.paintShift||0,opticalChar:l.opticalChar||'',punctStart:l.punctStart||0,punctStartChar:l.punctStartChar||'',punctRatio:l.punctRatio||0,punctCompression:l.punctCompression||0,bracketRatio:l.bracketRatio||0,bracketCompression:l.bracketCompression||0}));
   if(previous && previous.layoutSignature===layoutSignature){
@@ -2233,6 +2599,7 @@
   if(previous?.lineLayout?.length===lineLayout.length && lineLayout.every((l,i)=>{
    const old=previous.lineLayout[i];
    return old.start===l.start && old.end===l.end && old.hyphenate===l.hyphenate &&
+    old.hyphenFont===l.hyphenFont && old.hyphenKerning===l.hyphenKerning &&
     old.justify===l.justify && old.justifyMode===l.justifyMode &&
     Math.abs((old.opticalEnd||0)-(l.opticalEnd||0))<.002 &&
     Math.abs((old.paintShift||0)-(l.paintShift||0))<.002 &&
@@ -2297,8 +2664,8 @@
      if(!ch || !hangLastGlyph(doc,span,ch,line.opticalEnd,line.paintShift||0))return null;
      span.classList.add('folio-kp-optical-line');
     }
-    if(i===0&&indent>0)span.style.paddingInlineStart=indent+'px';
-    if(line.hyphenate)span.classList.add('folio-kp-hyphenated');
+    if(i===0&&indent>0)span.style.setProperty('padding-inline-start',indent+'px','important');
+    if(line.hyphenate&&!setDiscretionaryHyphen(span,runs,line.end))return null;
     // The plan and renderer must use identical glue: Western word spacing is
     // applied explicitly, rather than asking the browser to choose a different
     // justification strategy after the Knuth–Plass optimization.
@@ -2370,12 +2737,10 @@
    if(Math.abs(now.cjkSpacing-was.cjkSpacing)>.002){
     const gaps=line.querySelectorAll('.folio-kp-ideograph-glue');
     for(const gap of gaps){
-     gap.style.width=Math.max(0,now.cjkSpacing).toFixed(4)+'px';
-     gap.style.marginInlineStart=Math.min(0,now.cjkSpacing).toFixed(4)+'px';
+     setGlueSpacing(gap,now.cjkSpacing);
     }
     for(const track of line.querySelectorAll('.folio-kp-cjk-track')){
-     track.style.letterSpacing=now.cjkSpacing.toFixed(4)+'px';
-     track.style.marginInlineEnd='0px';
+     setTrackSpacing(track,now.cjkSpacing);
     }
     count++;
    }
@@ -2499,6 +2864,88 @@
  // Prepare the remaining paragraphs in idle slices, without mutating the
  // active chapter on every slice. A final batched commit avoids repeated
  // Chromium multicolumn pagination and preserves native DOM until ready.
+ // Map the priority window followed by the two source-order tails without
+ // allocating chapter-sized numeric arrays. The deferred path needs only
+ // its final paragraph queue; the synchronous path needs no order array.
+ function prioritizedParagraphIndex(order,start,count){
+  if(order<count)return start+order;
+  const tail=order-count;
+  return tail<start?tail:order;
+ }
+ function prioritizedParagraphs(paragraphs,start,count){
+  const queue=new Array(paragraphs.length);
+  for(let i=0;i<queue.length;i++)queue[i]=paragraphs[prioritizedParagraphIndex(i,start,count)];
+  return queue;
+ }
+ // A static querySelectorAll snapshot is already a stable ordered collection.
+ // Fresh jobs can defer an untouched suffix without copying each paragraph.
+ // Existing-composition jobs still visit the suffix to restore old line DOM.
+ function deferredParagraphTail(paragraphs,offset,priorityStart,priorityCount){
+  return {paragraphs,offset,priorityStart,priorityCount,length:paragraphs.length-offset};
+ }
+ function queuedParagraphAt(queue,index){
+  const original=queue.promoted?.get(index)??index;
+  return queue.paragraphs?queue.paragraphs[prioritizedParagraphIndex(queue.offset+original,queue.priorityStart,queue.priorityCount)]:queue[original];
+ }
+ // Static source-order snapshot: locate the anchor without scanning all
+ // paragraphs. Disconnects or unexpected order simply leave scheduling alone.
+ function sourceParagraphIndex(paragraphs,p){
+  let low=0,high=paragraphs.length;
+  while(low<high){
+   const mid=low+Math.floor((high-low)/2),other=paragraphs[mid];
+   if(other===p)return mid;
+   if(!other?.isConnected||typeof other.compareDocumentPosition!=='function')return -1;
+   const relation=other.compareDocumentPosition(p);
+   if(relation&1)return -1;
+   if(relation&4)low=mid+1;
+   else if(relation&2)high=mid;
+   else return -1;
+  }
+  return -1;
+ }
+ function originalQueueIndex(queue,source){
+  const start=queue.priorityStart,count=queue.priorityCount;
+  return (source>=start&&source<start+count?source-start:source<start?source+count:source)-queue.offset;
+ }
+ // A bounded sparse permutation preserves every pending candidate exactly
+ // once, including a partial solver at the frontier. Never reorder atomic
+ // jobs, their lookahead, or a finished queue awaiting commit.
+ function prioritizeRefinement(doc,anchor){
+  const state=cacheByDoc.get(doc),job=state?.refinement,q=job?.remaining;
+  if(!job||state.invalid||job.atomic||!q?.paragraphs||job.cursor>=q.length||
+     job.key!==state.key||job.preparationKey!==state.preparationKey||job.lookahead||
+     !anchor?.node?.isConnected||anchor.node.ownerDocument!==doc)return 0;
+  const p=(anchor.node.nodeType===1?anchor.node:anchor.node.parentElement)?.closest?.('p,li,dd,blockquote,figcaption');
+  if(!p||!doc.body.contains(p))return 0;
+  const index=sourceParagraphIndex(q.paragraphs,p);
+  if(index<0)return 0;
+  const first=Math.max(0,index-12),end=Math.min(q.paragraphs.length-1,index+12);
+  if(q.lastPriority===index)return 0;
+  // At most 100 swaps across the entire job. A single-pass reader must
+  // not create a chapter-sized permutation or continually postpone work.
+  let budget=100-(q.prioritySwaps||0);
+  if(budget<=0)return 0;
+  let front=job.cursor+(job.pendingOptimization||solverFlight?.job===job?1:0),swaps=0;
+  for(let source=first;source<=end&&front<q.length&&budget>0;source++){
+   const original=originalQueueIndex(q,source);
+   if(original<0||original>=q.length)continue;
+   const current=q.priorityInverse?.get(original)??original;
+   if(current<front)continue;
+   if(current!==front){
+    const displaced=q.promoted?.get(front)??front;
+    const forward=q.promoted||(q.promoted=new Map()),inverse=q.priorityInverse||(q.priorityInverse=new Map());
+    if(original===front){forward.delete(front);inverse.delete(original);}
+    else{forward.set(front,original);inverse.set(original,front);}
+    if(displaced===current){forward.delete(current);inverse.delete(displaced);}
+    else{forward.set(current,displaced);inverse.set(displaced,current);}
+    swaps++;budget--;
+   }
+   front++;
+  }
+  q.lastPriority=index;q.prioritySwaps=(q.prioritySwaps||0)+swaps;
+  if(state.stats)state.stats.progressivePrioritySwaps=(state.stats.progressivePrioritySwaps||0)+swaps;
+  return swaps;
+ }
  function typeset(doc,available,config={}){
   if(!doc?.body)return {enabled:false,processed:0};
   let state=cacheByDoc.get(doc);
@@ -2523,12 +2970,13 @@
   const appendReuse=appendKeep.size>0;
   if(config.appendOnly&&!appendCompatible)invalidate(doc);
   if(!config.appendOnly&&state.key===key&&!state.invalid)return {...state.stats,anchor:config.anchor,unchanged:true};
+  state.windowTried=new WeakSet();
   const preparationChanged=!!state.preparationKey&&state.preparationKey!==preparationKey;
   // Preparation generations can change without a different computed font
   // string (e.g. font-face replacement). Do not reuse the measured widths
   // from the previous preparation merely because the family name matches.
   if(preparationChanged){
-   metricsCacheByDoc.delete(doc);inkMetricsCacheByDoc.delete(doc);
+   metricsCacheByDoc.delete(doc);inkMetricsCacheByDoc.delete(doc);discretionaryShapesByDoc.delete(doc);
    paintMeasureByDoc.delete(doc);measuredTemplatesByDoc.delete(doc);planCachesByDoc.delete(doc);
    paragraphCachesByDoc.delete(doc);
   }
@@ -2537,6 +2985,7 @@
   // before remeasuring. A width-only change does NOT touch existing DOM.
   let anchor=config.anchor;
   if(!canReuse)anchor=restore(doc,anchor);
+  else discardRefinement(state);
   let appendRestoredParagraphs=0,appendPreservedMeasurements=0;
   if(appendCompatible){
    const {measured:measuredParagraphCache,eligible:eligibilityCache}=paragraphCaches(doc);
@@ -2573,7 +3022,7 @@
   let retargetedParagraphs=0,spacingUpdates=0,stabilizedParagraphs=0,retainedOpticalFits=0,restoredLayouts=0;
   const pending=[],toNative=[],toRetarget=[];
   const timestamps={};
-  const paragraphs=Array.from(doc.body.querySelectorAll('p,li,dd,blockquote,figcaption'));
+  const paragraphs=doc.body.querySelectorAll('p,li,dd,blockquote,figcaption');
   // A single large XHTML chapter should not monopolize an entire 300ms
   // animation frame. The existing idle pipeline finishes the remaining
   // paragraphs off the first-interaction path, then commits once with the
@@ -2591,17 +3040,30 @@
   const initialBudget=config.deferAll?0:Number.isFinite(config.budgetMs)?Math.max(0,config.budgetMs)
    :firstPaintProbe?Math.min(320,Math.max(150,count*24)):defaultBudget;
   const compositionStart=firstPaintProbe?(win.performance?.now?.()||Date.now()):start;
-  const priorityOrder=firstPaintProbe?.spread>0
-   ? [...Array.from({length:count},(_,i)=>firstPaintProbe.priorityStart+i),
-      ...Array.from({length:paragraphs.length},(_,i)=>i)
-       .filter(i=>i<firstPaintProbe.priorityStart||i>firstPaintProbe.targetEnd)]
-   :null;
+  // A capped chapter must not spend its entire budget before the reader's
+  // restored location. Prefer a bounded local neighbourhood, then preserve
+  // source order for the remaining work. This changes scheduling only, not
+  // line plans, quality thresholds, or the chapter-wide memory cap.
+  let priorityRange=firstPaintProbe?.spread>0?firstPaintProbe:null;
+  if(paragraphs.length>MAX_PARAGRAPHS&&!config.appendOnly&&!firstPaintProbe){
+   const anchorParagraph=anchor?.node?.ownerDocument===doc&&anchor.node.isConnected
+    ? (anchor.node.nodeType===1?anchor.node:anchor.node.parentElement)?.closest?.('p,li,dd,blockquote,figcaption'):null;
+   const anchorIndex=anchorParagraph?Array.prototype.indexOf.call(paragraphs,anchorParagraph):-1;
+   if(anchorIndex>=0){
+    priorityRange={priorityStart:Math.max(0,anchorIndex-12),targetEnd:Math.min(paragraphs.length-1,anchorIndex+12)};
+   }else if(Number(config.visibleFraction)>0.001){
+    const probe=visibleOpeningParagraphs(doc,paragraphs,config.visibleFraction);
+    if(probe?.spread>0)priorityRange=probe;
+   }
+  }
+  const priorityCount=priorityRange?priorityRange.targetEnd-priorityRange.priorityStart+1:0;
+  const priorityStart=priorityRange?.priorityStart||0;
   let budgetStopped=false,initialContinuation=null,appendRetainedParagraphs=0;
   const retainedValidation=[];
-  const remaining=config.deferAll?paragraphs:[];
+  let remaining=config.deferAll?(priorityRange?prioritizedParagraphs(paragraphs,priorityStart,priorityCount):paragraphs):[];
   if(config.deferAll)skipped=paragraphs.length;
   for(let orderIndex=0;!config.deferAll&&orderIndex<paragraphs.length;orderIndex++){
-   const paragraphIndex=priorityOrder?priorityOrder[orderIndex]:orderIndex;
+   const paragraphIndex=priorityRange?prioritizedParagraphIndex(orderIndex,priorityStart,priorityCount):orderIndex;
    const p=paragraphs[paragraphIndex];
    const previous=canReuse?state.entries.get(p):null;
    if(appendReuse&&previous&&appendKeep.has(p)){
@@ -2614,8 +3076,15 @@
    // Do not infer this policy from a zero time budget: timer resolution can
    // let a synchronous candidate slip through that boundary.
    if(processed>=MAX_PARAGRAPHS || budgetStopped ||
-      (firstPaintProbe&&(priorityOrder?orderIndex>=count:paragraphIndex>firstPaintProbe.targetEnd))||
+      (firstPaintProbe&&(priorityRange?orderIndex>=priorityCount:paragraphIndex>firstPaintProbe.targetEnd))||
       (win.performance?.now?.()||Date.now())-compositionStart>initialBudget){
+    if(!canReuse){
+     if(processed<MAX_PARAGRAPHS){
+      budgetStopped=true;
+      remaining=deferredParagraphTail(paragraphs,orderIndex,priorityStart,priorityCount);
+     }
+     skipped+=paragraphs.length-orderIndex;break;
+    }
     if(!budgetStopped && processed<MAX_PARAGRAPHS)budgetStopped=true;
     if(budgetStopped && processed<MAX_PARAGRAPHS)remaining.push(p);
     if(previous)toNative.push([p,previous]);skipped++;continue;
@@ -2630,7 +3099,12 @@
     // continuation is the first item in the idle queue. Never lose a
     // paragraph simply because the machine was busy during first paint.
     initialContinuation=previous?null:result.continuation;
-    budgetStopped=true;remaining.push(p);
+    budgetStopped=true;
+    if(!canReuse){
+     remaining=deferredParagraphTail(paragraphs,orderIndex,priorityStart,priorityCount);
+     skipped+=paragraphs.length-orderIndex;break;
+    }
+    remaining.push(p);
     if(previous)toNative.push([p,previous]);skipped++;continue;
    }
    if(!result){if(previous)toNative.push([p,previous]);skipped++;continue;}
@@ -2720,6 +3194,8 @@
    visibleFirstPaintProbed:firstPaintProbe?.probed??0,
    visibleFirstPaintSpread:firstPaintProbe?.spread??null,
    visibleFirstPaintPriorityStart:firstPaintProbe?.priorityStart??null,
+   cappedPriorityStart:paragraphs.length>MAX_PARAGRAPHS?priorityRange?.priorityStart??null:null,
+   cappedPriorityEnd:paragraphs.length>MAX_PARAGRAPHS?priorityRange?.targetEnd??null:null,
    initialSolverDeferred:!!initialContinuation,
    progressiveRemaining:remaining.length,progressiveReady:false,progressivePrepared:0,
    progressiveCommitted:0,progressiveElapsedMs:0};
@@ -2733,18 +3209,136 @@
  // processed, avoiding a repagination per paragraph (and visible flicker).
  // One bounded lookahead, only while the current atomic job owns a real
  // numerical worker flight. Never advance the current solver or publish DOM.
+ // Traverse the two ends in descending distance order. The old stable sort
+ // preferred the lower source index on ties; preserve that exact ordering.
+ function selectReadingWindowVictims(first,last,count,index,entries,needed,sections=false){
+  const victims=[];
+  let left=0,right=count-1;
+  while(victims.length<needed&&left<=right){
+   const leftDistance=index-left,rightDistance=right-index;
+   if(Math.max(leftDistance,rightDistance)<=50)break;
+   let e;
+   if(leftDistance>=rightDistance){e=first;first=first.nextElementSibling;while(sections&&first&&first.localName!=='p')first=first.nextElementSibling;left++;}
+   else{e=last;last=last.previousElementSibling;while(sections&&last&&last.localName!=='p')last=last.previousElementSibling;right--;}
+   if(entries.has(e))victims.push(e);
+  }
+  return victims;
+ }
+ // Revalidate the live block sequence in one walk. A saved prose certificate
+ // cannot authorize inserted stray text or a foreign-namespace lookalike.
+ // Retain just the endpoints; eviction follows the verified sibling sequence
+ // synchronously, so even a full budget needs no chapter-sized array.
+ function readingWindowHeadingSafe(node){
+  if(node.namespaceURI!=='http://www.w3.org/1999/xhtml'||!node.textContent.trim()||node.style.length||node.hasAttribute('hidden')||node.hasAttribute('dir')||node.getAttribute('aria-hidden')==='true'||node.hasAttribute('data-folio-kp'))return false;
+  let seen=0,length=0;
+  function visit(parent,depth){
+   for(let n=parent.firstChild;n;n=n.nextSibling){
+    if(++seen>256)return false;
+    if(n.nodeType===3){length+=(n.nodeValue||'').length;if(length>2200)return false;continue;}
+    if(n.nodeType!==1||n.namespaceURI!=='http://www.w3.org/1999/xhtml')return false;
+    // Reader-generated Latin font wrappers are leaves, not authored spans.
+    if(n.localName==='span'&&n.className==='folio-latin'&&n.attributes.length===1){
+     if(n.childElementCount||!visit(n,depth))return false;
+    }else{
+     if(depth>=4||!/^(?:em|strong|b|i|span|u|s|small|cite|dfn|var|mark)$/.test(n.localName))return false;
+     for(const a of n.attributes)if(a.name!=='xmlns'&&!a.name.startsWith('xmlns:'))return false;
+     if(!visit(n,depth+1))return false;
+    }
+   }
+   return true;
+  }
+  return visit(node,0)&&!/[\u0590-\u08ff\u2028-\u202e\u2066-\u2069]/u.test(node.textContent);
+ }
+ function readingWindowStructure(body,heading,anchor,sections=false){
+  let count=0,index=-1,first=null,last=null;
+  for(let node=body.firstChild;node;node=node.nextSibling){
+   if(node.nodeType!==1){
+    if(node.nodeType!==3||/[^\t\n\r ]/u.test(node.nodeValue||''))return null;
+    continue;
+   }
+   if(node.namespaceURI!=='http://www.w3.org/1999/xhtml')return null;
+   if(sections&&/^h[1-6]$/.test(node.localName)){
+    if(!readingWindowHeadingSafe(node))return null;
+    continue;
+   }
+   if(node===heading){if(count!==0)return null;continue;}
+   if(node.localName!=='p'||node.namespaceURI!=='http://www.w3.org/1999/xhtml')return null;
+   if(node===anchor)index=count;
+   if(!first)first=node;
+   last=node;count++;
+  }
+  return index>=0?{first,last,index,count}:null;
+ }
+ // Prepare a bounded replacement window without touching live prose.
+ function beginReadingWindow(doc,anchor,options={}){
+  const sections=options.sectionHeadings===true;
+  const state=cacheByDoc.get(doc),body=doc?.body;
+  if(!body||!state||state.invalid||state.refinement||state.deferredPending?.length||
+     state.entries.size>MAX_PARAGRAPHS||state.stats?.processed!==state.entries.size||
+     doc.fonts?.status!=='loaded'||!anchor?.node?.isConnected||anchor.node.ownerDocument!==doc)return false;
+  // The reader's plain-prose certificate permits one leading H1. It is
+  // not a typesetting candidate; a caret in it selects the first paragraph.
+  const heading=body.firstElementChild?.localName==='h1'?body.firstElementChild:null;
+  if(!sections&&heading&&(heading.hasAttribute('style')&&heading.style.length||heading.hasAttribute('hidden')||heading.hasAttribute('dir')||heading.getAttribute('aria-hidden')==='true'||[...heading.children].some(el=>el.localName!=='span'||el.className!=='folio-latin'||el.childElementCount)))return false;
+  const anchorElement=(anchor.node.nodeType===1?anchor.node:anchor.node.parentElement)?.closest(sections?'p,h1,h2,h3,h4,h5,h6':'p,h1');
+  if(anchorElement?.parentNode!==body)return false;
+  const adjacent=(e,forward)=>{do{e=forward?e.nextElementSibling:e.previousElementSibling;}while(sections&&e&&/^h[1-6]$/.test(e.localName));return e;};
+  const p=sections&&anchorElement.localName!=='p'?(adjacent(anchorElement,true)||adjacent(anchorElement,false)):anchorElement===heading&&heading?heading.nextElementSibling:anchorElement;
+  if(p?.parentNode!==body||p.localName!=='p')return false;
+  if(body.childElementCount-(heading?1:0)<=MAX_PARAGRAPHS)return false;
+  // Ordinary turns inside an already composed region must not traverse the
+  // entire chapter merely to decide that no window is needed.
+  const tried=state.windowTried||(state.windowTried=new WeakSet());
+  let first=p,last=p;
+  for(let i=0;i<12;i++){const e=adjacent(first,false);if(!e||e===heading)break;first=e;}
+  for(let i=0;i<12;i++){const e=adjacent(last,true);if(!e)break;last=e;}
+  const remaining=[];
+  for(let e=first;e;e=adjacent(e,true)){
+   if(e.localName!=='p')return false;
+   if(!state.entries.has(e)&&!tried.has(e))remaining.push(e);
+   if(e===last)break;
+  }
+  if(!remaining.length)return false;
+  // The reader can supply a live source-policy check. Run it only when
+  // local demand exists, before scanning the whole chapter or creating an
+  // atomic job. A rejected request leaves no failure markers or DOM writes.
+  if(options.authorize!==undefined){
+   try{if(typeof options.authorize!=='function'||options.authorize()!==true)return false;}catch{return false;}
+  }
+  const free=MAX_PARAGRAPHS-state.entries.size,needed=Math.max(0,remaining.length-free);
+  const structure=readingWindowStructure(body,heading,p,sections);
+  if(!structure||structure.count<=MAX_PARAGRAPHS)return false;
+  const {first:head,last:tail,index,count}=structure,start=Math.max(0,index-12),end=Math.min(count-1,index+12);
+  const victims=needed?selectReadingWindowVictims(head,tail,count,index,state.entries,needed,sections):[];
+  if(!free&&!victims.length)return false;
+  const job={key:state.key,preparationKey:state.preparationKey,available:state.available,remaining,cursor:0,results:[],atomic:true,
+   windowVictims:victims,windowFailures:new Set(),pendingOptimization:null,elapsedMs:0,attempted:0,eligible:0,startedAt:Date.now()};
+  state.refinement=job;startAtomicGuard(doc,job);
+  if(job.sourceChanged){discardRefinement(state);return false;}
+  Object.assign(state.stats,{progressiveRemaining:remaining.length,progressiveReady:false,progressivePrepared:0,
+   readingWindowPending:true,readingWindowStart:start,readingWindowEnd:end});
+  return true;
+ }
+ function cancelReadingWindow(doc){
+  const state=cacheByDoc.get(doc),job=state?.refinement;
+  if(!job?.windowVictims)return false;
+  discardRefinement(state);
+  Object.assign(state.stats,{progressiveRemaining:0,progressiveReady:false,progressivePrepared:0,readingWindowPending:false});
+  return true;
+ }
+ function refinementCapacity(state,job){return Math.max(0,MAX_PARAGRAPHS-(state.stats?.processed||0))+(job.windowVictims?.length||0);}
  function canPrefetchPendingMeasurement(doc){
   const state=cacheByDoc.get(doc),job=state?.refinement;
   return !!(job?.atomic&&!state.invalid&&solverFlight?.job===job&&
    job.pendingOptimization?.kind==='solver'&&job.cursor+1<job.remaining.length&&
-   !job.lookahead&&(state.stats?.processed||0)+job.results.length+1<MAX_PARAGRAPHS);
+   !job.lookahead&&job.results.length+1<refinementCapacity(state,job));
  }
  function prefetchPendingMeasurement(doc,config={}){
   if(!canPrefetchPendingMeasurement(doc))return {attempted:false};
   const state=cacheByDoc.get(doc),job=state.refinement;
   const start=performance.now(),limit=Math.max(1,Math.min(12,Number(config.budgetMs)||1));
   if(!atomicSourceValid(doc,state,job))return {attempted:false,stale:true,sourceChanged:true};
-  const index=job.cursor+1,p=job.remaining[index];
+  const index=job.cursor+1,p=queuedParagraphAt(job.remaining,index);
   // Mark the single opportunity even for ineligible paragraphs. The normal
   // frontier still performs eligibility and source checks in original order.
   job.lookahead={index,paragraph:p,pending:null};
@@ -2777,10 +3371,10 @@
   let attempted=0,eligible=0,continuationEligibilitySkips=0,visited=0;
   while(job.cursor<job.remaining.length && (visited===0 || now()-start<limit)){
    visited++;
-   if((state.stats?.processed||0)+job.results.length>=MAX_PARAGRAPHS){
+   if(job.results.length>=refinementCapacity(state,job)){
     job.cursor=job.remaining.length;break;
    }
-   const p=job.remaining[job.cursor];
+   const p=queuedParagraphAt(job.remaining,job.cursor);
    if(job.lookahead&&job.lookahead.index<=job.cursor){
     const ahead=job.lookahead;job.lookahead=null;
     if(ahead.index===job.cursor&&ahead.paragraph===p&&!job.pendingOptimization&&ahead.pending){
@@ -2799,6 +3393,7 @@
    if(job.pendingOptimization)continuationEligibilitySkips++;
    const fresh=job.pendingOptimization?null:eligibleWithCache(p,win,job.preparationKey,job.available);
    if(!job.pendingOptimization && !fresh){
+    job.windowFailures?.add(p);
     job.pendingOptimization=null;job.cursor++;continue;
    }
    // Stop the DP at a safe candidate boundary when the idle budget expires.
@@ -2814,13 +3409,18 @@
     break;
    }
    job.pendingOptimization=null;job.cursor++;
-   if(!result || result.reuse || result.retarget || !result.fragments)continue;
+   if(!result || result.reuse || result.retarget || !result.fragments){job.windowFailures?.add(p);continue;}
    // An EPUB's author content must remain unchanged throughout the operation.
    if(result.sourceText!==p.textContent)continue;
    job.results.push([p,result]);eligible++;job.eligible++;
   }
   job.elapsedMs+=now()-start;
   const ready=job.cursor>=job.remaining.length;
+  if(ready){
+   // Commit still needs the detached results and (for atomic jobs) its
+   // source witness, but no longer needs the chapter-wide node snapshot.
+   job.remaining={length:job.cursor};job.pendingOptimization=null;job.lookahead=null;
+  }
   if(state.stats){
    state.stats.progressiveRemaining=job.remaining.length-job.cursor;
    state.stats.progressiveReady=ready;
@@ -2844,6 +3444,23 @@
   closeAtomicGuard(job);
   let remembered=null,committed=0,lines=0,chars=0;
   const validation=[];
+  if(job.windowVictims){
+   const accepted=job.results.filter(([p,result])=>p.isConnected&&!state.entries.has(p)&&doc.body.contains(p)&&result.sourceText===p.textContent);
+   const victims=job.windowVictims.filter(p=>p.isConnected&&state.entries.has(p)&&!p.contains(anchor?.node||null));
+   const free=Math.max(0,MAX_PARAGRAPHS-state.entries.size);
+   job.results=accepted.slice(0,free+victims.length);
+   const exchanges=Math.max(0,job.results.length-free);
+   for(const p of job.windowFailures)state.windowTried.add(p);
+   for(const p of victims.slice(0,exchanges)){
+    const record=state.entries.get(p);
+    p.replaceChildren(...record.original.childNodes);p.removeAttribute('data-folio-kp');p.style.removeProperty('--folio-kp-indent');
+    state.entries.delete(p);state.stats.processed--;state.stats.skipped++;state.stats.lines-=record.lines;state.stats.chars-=record.chars;
+   }
+   state.stats.readingWindowPending=false;
+   state.stats.readingWindowCommits=(state.stats.readingWindowCommits||0)+(job.results.length?1:0);
+   state.stats.readingWindowExchanges=(state.stats.readingWindowExchanges||0)+exchanges;
+   state.stats.readingWindowFills=(state.stats.readingWindowFills||0)+job.results.length-exchanges;
+  }
   for(const [p,result] of job.results){
    if(!p.isConnected||state.entries.has(p)||!doc.body.contains(p)||
       result.sourceText!==p.textContent)continue;
@@ -2853,7 +3470,7 @@
    p.replaceChildren(...result.fragments);
    p.setAttribute('data-folio-kp','');
    state.entries.set(p,{...result,original,prepKey:job.preparationKey,
-    layoutCache:new Map()});
+    layoutCache:new Map(),readingWindow:!!job.windowVictims});
    validation.push([p,result]);committed++;lines+=result.lines;chars+=result.chars;
   }
   if(state.stats){
@@ -2877,28 +3494,95 @@
  // publishers can add masks. If the whole mark cannot be painted inside its
  // own column's safe ink gutter, the entire optimized paragraph is restored.
  // This pass runs ONLY after a real composition, never inside Knuth-Plass DP.
+ // The outer masks belong to the reader shell, not the iframe. Both
+ // components must agree on the exact paintable gutter of every spread.
+ function opticalOuterGutter(left,right,fontSize){
+  if(![left,right,fontSize].every(Number.isFinite)||Math.min(left,right)<16)return 0;
+  return Math.max(0,Math.min(8,fontSize*.32,left-10,right-10));
+ }
+ // Canvas cannot reproduce arbitrary CSS OpenType features or axis overrides.
+ // Do not certify a hanging mark using a potentially different glyph outline.
+ function opticalInkFont(cs){
+  const normal=value=>!value||value==='normal';
+  if(!normal(cs.fontFeatureSettings)||!normal(cs.fontVariationSettings)||
+     !normal(cs.fontVariantAlternates)||!normal(cs.fontVariantEastAsian)||
+     !normal(cs.fontVariantNumeric)||!normal(cs.fontVariantPosition)||
+     !normal(cs.fontVariantCaps)||!normal(cs.fontVariantLigatures)||!normal(cs.fontLanguageOverride)||
+     (cs.fontSizeAdjust&&cs.fontSizeAdjust!=='none')||
+     (cs.textRendering&&cs.textRendering!=='auto')||
+     (cs.fontStretch&&cs.fontStretch!=='normal'&&cs.fontStretch!=='100%')||
+     (cs.fontOpticalSizing&&cs.fontOpticalSizing!=='auto')||
+     (cs.direction&&cs.direction!=='ltr')||(cs.writingMode&&cs.writingMode!=='horizontal-tb'))return null;
+  const font=cs.font||`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  const kerning=cs.fontKerning||'auto';
+  if(!font||!['auto','normal','none'].includes(kerning))return null;
+  return {font,kerning};
+ }
+ function bindOpticalInkFont(ctx,font,kerning){
+  // Canvas silently ignores invalid font assignments. If the getter did
+  // not change, distinguish a valid equivalent spelling from a rejected
+  // assignment using a different, known valid font. Never cache the latter.
+  const previous=ctx.font;
+  ctx.font=font;
+  if(ctx.font===previous&&font!==previous){
+   ctx.font='10px sans-serif';
+   if(ctx.font===previous)ctx.font='11px serif';
+   const sentinel=ctx.font;
+   if(sentinel===previous)return false;
+   ctx.font=font;
+   if(ctx.font===sentinel)return false;
+  }
+  if(!ctx.font)return false;
+  try{ctx.fontKerning=kerning}catch{}
+  if(ctx.fontKerning!==kerning&&(kerning!=='auto'||ctx.fontKerning!==undefined))return false;
+  // The actualBoundingBoxLeft/Right reference is the text alignment point.
+  ctx.textAlign='left';ctx.direction='ltr';
+  return true;
+ }
  function opticalPaintBoundaries(doc,pending,allowAdjust=true,markLists=null){
   // A batch consisting exclusively of explicit no-mark plans needs no
   // body geometry, viewport metrics or Canvas initialization for ink.
   if(pending.every(([,result])=>result?.hasOpticalMarks===false))
    return {checked:0,unsafe:new Set(),paintAdjustments:[],measurements:0,cacheHits:0,inspectedParagraphs:0,inspectedLines:0};
+  // An unavailable ink proof must not certify a paragraph as safe. Keep
+  // no-mark paragraphs on the cheap path and inspect unknown legacy plans.
+  const unavailable=()=>{
+   const unsafe=new Set();
+   for(const [p,result] of pending){
+    if(!p.isConnected||result?.hasOpticalMarks===false)continue;
+    if(result?.hasOpticalMarks===true){unsafe.add(p);continue;}
+    try{if(p.querySelectorAll('.folio-kp-optical-end,.folio-kp-punct-start').length)unsafe.add(p);}
+    catch{unsafe.add(p);}
+   }
+   return {checked:0,unsafe,paintAdjustments:[],measurements:0,cacheHits:0,inspectedParagraphs:0,inspectedLines:0};
+  };
+  try{
   const win=doc.defaultView,body=doc.body,br=body.getBoundingClientRect();
   const style=win.getComputedStyle(body),columns=Math.max(1,parseInt(style.columnCount,10)||1);
   const gap=Math.max(0,parseFloat(style.columnGap)||0);
   const colWidth=(br.width-gap*(columns-1))/columns;
-  if(!(colWidth>80))return {checked:0,unsafe:new Set()};
+  if(![br.left,br.width,colWidth,gap,columns].every(Number.isFinite)||!(colWidth>80))return unavailable();
   const step=colWidth+gap;
   // Each spread has real external page margins; its inner columns have a
   // separate inter-column gutter. Do not mistake a zero column-gap in the
   // single-column reading mode for zero *paintable* page margin.
   const viewportWidth=doc.documentElement.clientWidth||win.innerWidth,viewportHeight=win.innerHeight;
-  const outerLeft=Math.max(0,br.left),outerRight=Math.max(0,viewportWidth-br.right);
+  if(!Number.isFinite(viewportWidth)||viewportWidth<=0||!Number.isFinite(viewportHeight)||viewportHeight<=0)return unavailable();
+  // body.getBoundingClientRect() includes the current page translation.
+  // Its resolved CSS left is the unshifted shell margin (Folio positions
+  // body absolutely); use that to certify offscreen and translated spreads.
+  const cssLeft=parseFloat(style.left);
+  const origin=Number.isFinite(cssLeft)?cssLeft:br.left;
+  const outerLeft=Math.max(0,origin),outerRight=Math.max(0,viewportWidth-origin-br.width);
   const innerGutter=Math.min(12,Math.max(0,gap*.38));
-  const outerLeftGutter=Math.min(16,outerLeft),outerRightGutter=Math.min(16,outerRight);
+  const outerGutter=opticalOuterGutter(outerLeft,outerRight,parseFloat(style.fontSize)||20);
+  // The shell overlaps the column by half a pixel when no gutter is open.
+  // Retain a small rounding reserve when it is open as well.
+  const outerLeftGutter=outerGutter-.5,outerRightGutter=outerGutter-.5;
   let record=allowAdjust?paintMeasureByDoc.get(doc):null;
   if(!record){
    const canvas=doc.createElement('canvas'),ctx=canvas.getContext('2d');
-   if(!ctx)return {checked:0,unsafe:new Set(),measurements:0,cacheHits:0};
+   if(!ctx)return unavailable();
    record={ctx,inkCache:new MetricCache(METRIC_INK_ENTRIES,METRIC_INK_BYTES,128)};if(allowAdjust)paintMeasureByDoc.set(doc,record);
   }
   const {ctx,inkCache}=record;
@@ -2913,7 +3597,9 @@
    if(markLists)markLists.set(p,marks);
    if(!marks.length)continue;
    inspectedParagraphs++;
+   const adjustmentStart=paintAdjustments.length;
    let activeLine=null,safeColumnLeft=0,safeColumnRight=0,columnRight=0,lr=null;
+   try{
    for(const mark of marks){
     const line=mark.closest('.folio-kp-line');
     // Only direct, optimized line children belong to this paragraph. A
@@ -2922,6 +3608,7 @@
     if(line!==activeLine){
      activeLine=line;inspectedLines++;
      lr=line.getBoundingClientRect();
+     if(![lr.left,lr.right,lr.top,lr.bottom].every(Number.isFinite)||lr.right<=lr.left||lr.bottom<=lr.top){unsafe.add(p);break;}
      const idx=Math.max(0,Math.floor((lr.left-br.left+Math.min(colWidth*.10,12))/step));
      const left=br.left+idx*step,right=left+colWidth;
      columnRight=right;
@@ -2931,19 +3618,25 @@
     }
     const opening=mark.classList.contains('folio-kp-punct-start');
     const content=mark.textContent.trim(),ch=opening?first(content):last(content);
-    if(!ch)continue;
+    if(!ch){unsafe.add(p);break;}
     const cs=win.getComputedStyle(mark),r=mark.getBoundingClientRect();
-    const font=cs.font||`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-    const key=font+'\0'+ch;let box=inkCache.get(key);
-    if(!box){ctx.font=font;try{ctx.fontKerning='auto'}catch{}const m=ctx.measureText(ch);measurements++;
+    if(!Number.isFinite(r.left)){unsafe.add(p);break;}
+    const inkFont=opticalInkFont(cs);
+    if(!inkFont){unsafe.add(p);break;}
+    const {font,kerning}=inkFont;
+    const key=font+'\0'+kerning+'\0'+ch;let box=inkCache.get(key);
+    if(!box){
+     if(!bindOpticalInkFont(ctx,font,kerning)){unsafe.add(p);break;}
+     const m=ctx.measureText(ch);measurements++;
      box={left:m.actualBoundingBoxLeft,right:m.actualBoundingBoxRight};
-     inkCache.set(key,box);}
+     if(Number.isFinite(box.left)&&Number.isFinite(box.right))inkCache.set(key,box);}
     else cacheHits++;
     checked++;
     if(!Number.isFinite(box.left)||!Number.isFinite(box.right)){
      unsafe.add(p);break;
     }
     const inkLeft=r.left-box.left,inkRight=r.left+box.right;
+    if(!Number.isFinite(inkLeft)||!Number.isFinite(inkRight)||inkRight<=inkLeft){unsafe.add(p);break;}
     const inView=lr.left>=-0.5&&lr.right<=viewportWidth+0.5&&
      lr.top<viewportHeight&&lr.bottom>0;
     const safeLeft=Math.max(safeColumnLeft,inView?1.5:-Infinity);
@@ -2966,8 +3659,12 @@
     }
     if(inkLeft<safeLeft-0.01||inkRight+paintDelta>safeRight-0.01){unsafe.add(p);break;}
    }
+   }catch{unsafe.add(p);}
+   // Do not write a calibration for a paragraph that is about to be restored.
+   if(unsafe.has(p))paintAdjustments.length=adjustmentStart;
   }
   return {checked,unsafe,paintAdjustments,measurements,cacheHits,inspectedParagraphs,inspectedLines};
+  }catch{return unavailable();}
  }
  // Cross-document replay has no optimizer state. Recheck actual ink without
  // performing another calibration, and compare the actual line geometry and
@@ -2975,7 +3672,7 @@
  function verifyClonedInk(doc,paragraphs,source){
   if(paragraphs.length!==source.length||doc.fonts.status!=='loaded')return false;
   const win=doc.defaultView;
-  const sameStyle=(a,b)=>{const x=win.getComputedStyle(a),y=b.ownerDocument.defaultView.getComputedStyle(b);return ['font','fontKerning','fontFeatureSettings','fontVariationSettings','letterSpacing','wordSpacing','lineHeight','writingMode','direction','visibility','overflowX','overflowY','transform','textShadow','clipPath'].every(k=>x[k]===y[k]);};
+  const sameStyle=(a,b)=>{const x=win.getComputedStyle(a),y=b.ownerDocument.defaultView.getComputedStyle(b);return ['font','fontKerning','fontFeatureSettings','fontVariationSettings','fontStretch','fontVariantCaps','fontVariantAlternates','fontVariantEastAsian','fontVariantNumeric','fontVariantPosition','fontVariantLigatures','fontLanguageOverride','fontSizeAdjust','textRendering','fontOpticalSizing','letterSpacing','wordSpacing','lineHeight','writingMode','direction','visibility','overflowX','overflowY','transform','textShadow','clipPath'].every(k=>x[k]===y[k]);};
   const pending=[];let expectedMarks=0;
   for(let i=0;i<paragraphs.length;i++){
    const p=paragraphs[i],q=source[i];if(!p.isConnected||!q.isConnected||!sameStyle(p,q)||p.innerHTML!==q.innerHTML)return false;
@@ -2993,6 +3690,53 @@
   const paint=opticalPaintBoundaries(doc,pending,false);
   return paint.checked===expectedMarks&&!paint.unsafe.size;
  }
+ // Mixed-script geometry is an optional post-layout correction. A failed
+ // Range read must not consume the entire deferred validation batch, and
+ // no partial correction for an unmeasurable line may reach the write phase.
+ function collectMixedFitCalibration(doc,pending){
+  const win=doc.defaultView,calibration=[];
+  let calibrationRange=null,calibrationCandidates=0,calibrationSkipped=0,calibrationFailures=0;
+  try{
+   for(const [p,result] of pending){
+    if(!p.isConnected||result.hasMixedFit===false){calibrationSkipped++;continue;}
+    calibrationCandidates++;
+    for(const line of p.children){
+     if(!line.classList.contains('folio-kp-mixed-fit'))continue;
+     const start=calibration.length;
+     try{
+      const gaps=line.querySelectorAll('.folio-kp-ideograph-glue');
+      if(gaps.length<2)continue;
+      let hasNegativeGlue=false;
+      for(const gap of gaps)if(parseFloat(gap.style.marginInlineStart)<0){hasNegativeGlue=true;break;}
+      if(hasNegativeGlue)continue;
+      if(!calibrationRange)calibrationRange=doc.createRange();
+      calibrationRange.selectNodeContents(line);
+      const rendered=calibrationRange.getBoundingClientRect().width;
+      const lineStyle=win.getComputedStyle(line);
+      const goal=line.getBoundingClientRect().width-(parseFloat(lineStyle.paddingInlineStart)||0);
+      const size=parseFloat(lineStyle.fontSize)||20;
+      if(![rendered,goal,size].every(Number.isFinite)||rendered<=0||goal<=0||size<=0){calibrationFailures++;continue;}
+      const delta=goal-rendered;
+      if(Math.abs(delta)<.8)continue;
+      const adjustment=Math.max(-size*.075,Math.min(size*.095,delta/gaps.length));
+      if(Math.abs(adjustment)<.02)continue;
+      for(const gap of gaps){
+       const prior=parseFloat(gap.style.width)||0;
+       if(!Number.isFinite(prior)||prior<0)throw Error('invalid mixed-fit glue');
+       const next=Math.max(0,Math.min(size*.195,prior+adjustment));
+       if(Math.abs(next-prior)>.01)calibration.push([gap,next]);
+      }
+     }catch{
+      calibration.length=start;calibrationFailures++;
+      // A broken Range need not be reusable for the next line.
+      try{calibrationRange?.detach?.();}catch{}
+      calibrationRange=null;
+     }
+    }
+   }
+  }finally{try{calibrationRange?.detach?.();}catch{}}
+  return {calibration,calibrationCandidates,calibrationSkipped,calibrationFailures};
+ }
  // Call after the pagination engine has already measured the column spread.
  // Otherwise scrollWidth on each paragraph forces an early whole-chapter layout.
  // Native fallback is still retained for any actual browser overflow.
@@ -3003,43 +3747,8 @@
   state.deferredPending=[];
   const win=doc.defaultView;
   const started=win.performance?.now?.()||Date.now();
-  const calibration=[];
-  // Reuse one DOM Range across the mixed-script lines. Range allocation is
-  // unnecessary for successive read-only geometry checks in the same doc.
-  let calibrationRange=null;
-  let calibrationCandidates=0,calibrationSkipped=0;
-  for(const [p,result] of pending){
-   // Fresh render results explicitly record mixed-fit markers in both
-   // candidate trees. Retargeted/unknown plans stay conservative.
-   if(result.hasMixedFit===false){
-    calibrationSkipped++;continue;
-   }
-   calibrationCandidates++;
-   for(const line of p.children){
-    if(!line.classList.contains('folio-kp-mixed-fit'))continue;
-    const gaps=line.querySelectorAll('.folio-kp-ideograph-glue');
-    if(gaps.length<2)continue;
-    let hasNegativeGlue=false;
-    for(const gap of gaps)if(parseFloat(gap.style.marginInlineStart)<0){hasNegativeGlue=true;break;}
-    if(hasNegativeGlue)continue;
-    if(!calibrationRange)calibrationRange=doc.createRange();
-    calibrationRange.selectNodeContents(line);
-    const rendered=calibrationRange.getBoundingClientRect().width;
-    const lineStyle=win.getComputedStyle(line);
-    const goal=line.getBoundingClientRect().width-(parseFloat(lineStyle.paddingInlineStart)||0);
-    const delta=goal-rendered;
-    if(Math.abs(delta)<.8)continue;
-    const size=parseFloat(lineStyle.fontSize)||20;
-    const adjustment=Math.max(-size*.075,Math.min(size*.095,delta/gaps.length));
-    if(Math.abs(adjustment)<.02)continue;
-    for(const gap of gaps){
-     const prior=parseFloat(gap.style.width)||0;
-     const next=Math.max(0,Math.min(size*.195,prior+adjustment));
-     if(Math.abs(next-prior)>.01)calibration.push([gap,next]);
-    }
-   }
-  }
-  for(const [gap,width] of calibration)gap.style.width=width.toFixed(4)+'px';
+  const {calibration,calibrationCandidates,calibrationSkipped,calibrationFailures}=collectMixedFitCalibration(doc,pending);
+  for(const [gap,width] of calibration)setGlueSpacing(gap,width);
   let checked=0,removed=0,changed=calibration.length>0;
   let keptRepairLines=0,keptRepairParagraphs=0;
   // A font's ink-side bearing, fractional CJK glue, and Chromium's rounded
@@ -3100,8 +3809,8 @@
   for(const repair of repairs){
    const spacing=repair.newValue;
    for(const [node,,track] of repair.glues){
-    if(track){node.style.letterSpacing=spacing.toFixed(4)+'px';node.style.marginInlineEnd='0px';}
-    else{node.style.width=Math.max(0,spacing).toFixed(4)+'px';node.style.marginInlineStart=Math.min(0,spacing).toFixed(4)+'px';}
+    if(track)setTrackSpacing(node,spacing);
+    else setGlueSpacing(node,spacing);
    }
   }
   // Read all overflow geometry together, BEFORE restoring any paragraph.
@@ -3242,12 +3951,15 @@
    if(saved?.original)p.replaceChildren(...saved.original.childNodes);
    p.removeAttribute('data-folio-kp');
    state.entries.delete(p);
+   if(saved?.readingWindow)state.windowTried?.add(p);
    state.stats.processed--;state.stats.skipped++;state.stats.lines-=result.lines;state.stats.chars-=result.chars;
    removed++;changed=true;
   }
   changed=changed||keptRepairLines>0;
   state.stats.validationCalibrationCandidatesTotal=(state.stats.validationCalibrationCandidatesTotal||0)+calibrationCandidates;
   state.stats.validationCalibrationSkippedTotal=(state.stats.validationCalibrationSkippedTotal||0)+calibrationSkipped;
+  state.stats.validationCalibrationFailures=calibrationFailures;
+  state.stats.validationCalibrationFailuresTotal=(state.stats.validationCalibrationFailuresTotal||0)+calibrationFailures;
   state.stats.validationMs=(win.performance?.now?.()||Date.now())-started;
   state.stats.validationChecked=checked;
   for(const [key,value] of Object.entries({validationEndMarkScans:endMarkScans,validationEndMarkLineLookups:endMarkLineLookups,validationLineGeometryReads:lineGeometryReads,validationLineGeometryReuses:lineGeometryReuses,validationRepairWidthReads:repairWidthReads,validationRepairLineWidthReads:repairLineWidthReads,validationRepairWidthReuses:repairWidthReuses,validationRepairLineWidthReuses:repairLineWidthReuses,validationSharedMarkScans:sharedMarkScans})){
@@ -3284,19 +3996,25 @@
  function releaseDetached(doc){
   const s=cacheByDoc.get(doc);if(!s)return;
   if([...s.entries.keys()].some(p=>doc.body.contains(p)))throw Error('cannot release mounted quality layout');
-  closeAtomicGuard(s.refinement);cacheByDoc.delete(doc);
+  discardRefinement(s);cacheByDoc.delete(doc);
  }
- function invalidate(doc){const s=cacheByDoc.get(doc);if(s){closeAtomicGuard(s.refinement);s.invalid=true;s.refinement=null;if(s.stats)s.stats.progressiveReady=false;}paragraphCachesByDoc.delete(doc);metricsCacheByDoc.delete(doc);inkMetricsCacheByDoc.delete(doc);preparedTextCachesByDoc.delete(doc);paintMeasureByDoc.delete(doc);measuredTemplatesByDoc.delete(doc);planCachesByDoc.delete(doc);}
+ function invalidate(doc){const s=cacheByDoc.get(doc);if(s){discardRefinement(s);s.invalid=true;if(s.stats){s.stats.progressiveReady=false;s.stats.readingWindowPending=false;}}paragraphCachesByDoc.delete(doc);metricsCacheByDoc.delete(doc);inkMetricsCacheByDoc.delete(doc);discretionaryShapesByDoc.delete(doc);paintMeasureByDoc.delete(doc);measuredTemplatesByDoc.delete(doc);planCachesByDoc.delete(doc);
+  // Retain only bounded, unmeasured lexical tokens, keyed by complete text
+  // and hyphenation generation. They contain no DOM, font or page geometry.
+  // Weak document ownership still releases the cache when the iframe dies.
+ }
  function stats(doc){return cacheByDoc.get(doc)?.stats||null;}
  // Diagnostics contain counts/estimated bytes only, never text or font data.
  function cacheStats(doc){const plans=planCachesByDoc.get(doc);return {
   plans:plans?.size||0,estimatedPlanBytes:plans?.bytes||0,
-  planEvictions:plans?.evictions||0,planHits:plans?.hits||0,planMisses:plans?.misses||0,planByteBudget:MAX_PLAN_CACHE_BYTES,
+  planEvictions:plans?.evictions||0,planSkipped:plans?.skipped||0,planHits:plans?.hits||0,planMisses:plans?.misses||0,planByteBudget:MAX_PLAN_CACHE_BYTES,
   planEntryBudget:MAX_PLAN_CACHE_ENTRIES,
   measuredTemplates:measuredTemplatesByDoc.get(doc)?.size||0,
   estimatedTemplateBytes:measuredTemplatesByDoc.get(doc)?.bytes||0,
   templateByteBudget:MAX_TEMPLATE_CACHE_BYTES,
   preparedTexts:preparedTextCachesByDoc.get(doc)?.size||0,
+  preparedTextHits:preparedTextCachesByDoc.get(doc)?.lexicalHits||0,
+  preparedTextMisses:preparedTextCachesByDoc.get(doc)?.lexicalMisses||0,
   estimatedPreparedTextBytes:preparedTextCachesByDoc.get(doc)?.bytes||0,
   preparedTextByteBudget:MAX_PREPARED_TEXT_BYTES,
   glyphWidths:metricsCacheByDoc.get(doc)?.size||0,
@@ -3307,8 +4025,15 @@
   estimatedGlyphInkBytes:inkMetricsCacheByDoc.get(doc)?.bytes||0,
   glyphInkByteBudget:METRIC_INK_BYTES,
   glyphInkEvictions:inkMetricsCacheByDoc.get(doc)?.evictions||0,
+  discretionaryShapes:discretionaryShapesByDoc.get(doc)?.size||0,
+  discretionaryShapeHits:discretionaryShapesByDoc.get(doc)?.hits||0,
+  discretionaryShapeMisses:discretionaryShapesByDoc.get(doc)?.misses||0,
+  estimatedDiscretionaryShapeBytes:discretionaryShapesByDoc.get(doc)?.bytes||0,
+  discretionaryShapeByteBudget:MAX_DISCRETIONARY_SHAPE_BYTES,
+  discretionaryShapeEvictions:discretionaryShapesByDoc.get(doc)?.evictions||0,
+  discretionaryShapeSkipped:discretionaryShapesByDoc.get(doc)?.skipped||0,
   estimatedPaintInkBytes:paintMeasureByDoc.get(doc)?.inkCache?.bytes||0,
   paintInkByteBudget:METRIC_INK_BYTES
  };}
- return {typeset,refine,solvePendingInWorker,canPrefetchPendingMeasurement,prefetchPendingMeasurement,commitRefinement,validate,verifyClonedInk,restore,retainRestoredMeasurements,restoreMeasurementOverlap,releaseDetached,invalidate,stats,cacheStats,createPlanExchange,tokenize,discretionaryTokens,breakAfter,optimize,nodesFor,populateWidths,version:'1.52.50'};
+ return {typeset,beginReadingWindow,prioritizeRefinement,opticalOuterGutter,cancelReadingWindow,refine,solvePendingInWorker,canPrefetchPendingMeasurement,prefetchPendingMeasurement,commitRefinement,validate,verifyClonedInk,restore,retainRestoredMeasurements,restoreMeasurementOverlap,releaseDetached,invalidate,stats,cacheStats,createPlanExchange,tokenize,discretionaryTokens,breakAfter,optimize,nodesFor,populateWidths,version:'1.52.99-document-shared-shape-cache'};
 });

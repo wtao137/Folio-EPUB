@@ -1,13 +1,13 @@
 // Folio app shell. Books live in IndexedDB and never enter Cache Storage.
-const VERSION='v95.302-rich-measurements';
+const VERSION='v95.488-document-shared-shape-cache';
 const PREFIX='folio-shell:'+encodeURIComponent(self.registration.scope)+':';
 const CACHE=PREFIX+VERSION;
 // Release-time SRI pins: an incomplete or mixed deployment cannot install.
 const INTEGRITY={
  "./folio-hyphenation.js": "sha256-1TtUV/JSxq2gBZrSKodl0HiTBsCFk6e5DRI4dh8r8n8=",
  "./folio-math-spacing.js": "sha256-A4hloUtFIpxsg+7i93hWe5uEfNFoyO47ADbjcT0rFZk=",
- "./folio-knuth-plass.js": "sha256-rC6RG4TpKji54Xd0fs79J3bm4A1qWrF50khtiV+g9jg=",
- "./index.html": "sha256-zHawA0Y8HD6opC9C2t0IFWmOWPPLFBT0g54OIwUoRug=",
+ "./folio-knuth-plass.js": "sha256-CJ0cqqgBBUFjGIS0FYSXW8TPLjMx2GNVrkGVPOSz0Rc=",
+ "./index.html": "sha256-A5Pvp5MSbmEQNsyhNJf9dd7foWmdRRS2hUTjo+RBXbI=",
  "./manifest.webmanifest": "sha256-298Yo+5cED2wFFZvZk9r3orcxRHj5ZG+G+7MJUpgw2w=",
  "./icons/folio-192.png": "sha256-URVlnnYoVb8Hj0NsYXAyH47rzyU0iV+yaiJaWUWkAIg=",
  "./icons/folio-512.png": "sha256-rik/dtaEEBaw6/OyQM6z/vWGqelcWZuM9zXBMEQQLjo="
