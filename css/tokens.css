@@ -1,0 +1,196 @@
+/* ==========================================================================
+   Folio EPUB Reader — Unified Editorial Design System (v96.0)
+   Covers all application chrome, library, reader controls, drawers, overlays,
+   and bounded reading surfaces. EPUB iframe content remains untouched.
+   ========================================================================== */
+
+:root {
+  --bg: #f6f4ee;
+  --paper: #fbfaf7;
+  --surface: #fffefb;
+  --surface-subtle: #f2f1eb;
+  --rail: #f0efe9;
+  --ink: #222d27;
+  --ink-secondary: #49574f;
+  --muted: #697870;
+  --line: #e2e5de;
+  --line-subtle: #eceee8;
+  --accent: #2f5e4b;
+  --accent-hover: #244b3c;
+  --accent-light: #e5f0e9;
+  --accent-wash: color-mix(in srgb, var(--accent) 7%, transparent);
+  --folio-on-accent: #fffefb;
+  --folio-danger: #a84239;
+  --folio-danger-soft: color-mix(in srgb, var(--folio-danger) 10%, var(--surface));
+  --folio-gold: #9e7424;
+  --folio-gold-soft: #fdf4dd;
+  --folio-reading-paper: #fbfaf7;
+
+  --folio-stroke-strong: color-mix(in srgb, var(--accent) 30%, var(--line));
+  --folio-outline: color-mix(in srgb, var(--accent) 20%, transparent);
+  --folio-surface-hover: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  --folio-control-hover: color-mix(in srgb, var(--accent-light) 65%, var(--surface));
+  --folio-control-focus: color-mix(in srgb, var(--accent) 24%, transparent);
+  --folio-soft-overlay: color-mix(in srgb, var(--paper) 86%, transparent);
+
+  --folio-shadow-xs: 0 1px 2px rgba(20, 35, 26, .05);
+  --folio-shadow-sm: 0 2px 8px rgba(20, 35, 26, .06), 0 1px 2px rgba(20, 35, 26, .04);
+  --folio-shadow-md: 0 10px 30px rgba(20, 35, 26, .09), 0 2px 8px rgba(20, 35, 26, .04);
+  --folio-floating-shadow: 0 20px 54px rgba(17, 32, 23, .16), 0 4px 14px rgba(17, 32, 23, .06);
+  --folio-modal-shadow: var(--folio-floating-shadow);
+
+  --folio-field-bg: var(--paper);
+  --folio-field-border: var(--line);
+  --folio-field-hover: var(--surface);
+  --folio-field-hover-border: var(--folio-stroke-strong);
+  --folio-picker-bg: var(--surface);
+  --folio-picker-border: var(--line);
+  --folio-picker-active: var(--accent-light);
+  --folio-picker-shadow: var(--folio-floating-shadow);
+  --folio-scroll-thumb: #b6c2b9;
+  --folio-scroll-track: transparent;
+  --panel: var(--surface);
+  --hover: var(--folio-control-hover);
+
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, "Noto Serif CJK SC", "Songti SC", serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Disciplined type scale & weights (no awkward mid-weights that snap inconsistently across OSes) */
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --text-2xs: 10.5px;
+  --text-xs: 11.5px;
+  --text-sm: 12.5px;
+  --text-base: 13.5px;
+  --text-lg: 22px;
+
+  --folio-switch-thumb-off: #fffefb;
+
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+  --folio-control-radius: 11px;
+  --folio-field-radius: 10px;
+
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+
+  color-scheme: light;
+  font-synthesis: weight style;
+}
+
+/* Derived tokens must live on .app and each theme modifier so CSS re-evaluates var() references per theme */
+.app {
+  --folio-stroke-strong: color-mix(in srgb, var(--accent) 30%, var(--line));
+  --folio-outline: color-mix(in srgb, var(--accent) 20%, transparent);
+  --folio-surface-hover: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  --folio-control-hover: color-mix(in srgb, var(--accent-light) 65%, var(--surface));
+  --folio-control-focus: color-mix(in srgb, var(--accent) 24%, transparent);
+  --folio-soft-overlay: color-mix(in srgb, var(--paper) 86%, transparent);
+  --folio-field-bg: var(--paper);
+  --folio-field-border: var(--line);
+  --folio-field-hover: var(--surface);
+  --folio-field-hover-border: var(--folio-stroke-strong);
+  --folio-picker-bg: var(--surface);
+  --folio-picker-border: var(--line);
+  --folio-picker-active: var(--accent-light);
+  --folio-picker-shadow: var(--folio-floating-shadow);
+  --panel: var(--surface);
+  --hover: var(--folio-control-hover);
+}
+
+/* Themes: Warm (Sepia) & Night (Dark) */
+.app.theme-sepia {
+  --bg: #ede5d6;
+  --paper: #f1e7d4;
+  --surface: #faf3e5;
+  --surface-subtle: #e7dcc8;
+  --rail: #e7decb;
+  --ink: #3f3124;
+  --ink-secondary: #62503e;
+  --muted: #7b6957;
+  --line: #dccfb9;
+  --line-subtle: #e6dac6;
+  --accent: #7f5934;
+  --accent-hover: #674728;
+  --accent-light: #ebdec8;
+  --folio-on-accent: #fffaf1;
+  --folio-reading-paper: #f1e7d4;
+  --folio-scroll-thumb: #c0ae95;
+  --folio-floating-shadow: 0 20px 54px rgba(52, 36, 18, .18), 0 4px 14px rgba(52, 36, 18, .07);
+  --folio-stroke-strong: color-mix(in srgb, var(--accent) 30%, var(--line));
+  --folio-outline: color-mix(in srgb, var(--accent) 20%, transparent);
+  --folio-surface-hover: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  --folio-control-hover: color-mix(in srgb, var(--accent-light) 65%, var(--surface));
+  --folio-soft-overlay: color-mix(in srgb, var(--paper) 86%, transparent);
+  --folio-field-bg: var(--paper);
+  --folio-field-border: var(--line);
+  --folio-field-hover: var(--surface);
+  --folio-field-hover-border: var(--folio-stroke-strong);
+  --folio-picker-bg: var(--surface);
+  --folio-picker-border: var(--line);
+  --folio-picker-active: var(--accent-light);
+  --folio-picker-shadow: var(--folio-floating-shadow);
+  --panel: var(--surface);
+  color-scheme: light;
+}
+
+.app.theme-dark {
+  --bg: #1a211f;
+  --paper: #242b29;
+  --surface: #28322f;
+  --surface-subtle: #202826;
+  --rail: #1d2522;
+  --ink: #e2ebe5;
+  --ink-secondary: #c0cfc5;
+  --muted: #98aa9f;
+  --line: #374740;
+  --line-subtle: #2e3b35;
+  --accent: #95c5a5;
+  --accent-hover: #add6bb;
+  --accent-light: #31453b;
+  --folio-on-accent: #16231c;
+  --folio-switch-thumb-off: #c8d6cd;
+  --folio-danger: #e2887e;
+  --folio-gold: #efc77f;
+  --folio-gold-soft: #4c4026;
+  --folio-reading-paper: #242b29;
+  --folio-scroll-thumb: #4b6156;
+  --folio-shadow-xs: 0 1px 2px rgba(0, 0, 0, .2);
+  --folio-shadow-sm: 0 2px 10px rgba(0, 0, 0, .25);
+  --folio-shadow-md: 0 12px 34px rgba(0, 0, 0, .38);
+  --folio-floating-shadow: 0 22px 60px rgba(0, 0, 0, .52), 0 4px 14px rgba(0, 0, 0, .26);
+  --folio-stroke-strong: color-mix(in srgb, var(--accent) 32%, var(--line));
+  --folio-outline: color-mix(in srgb, var(--accent) 22%, transparent);
+  --folio-surface-hover: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  --folio-control-hover: color-mix(in srgb, var(--accent-light) 65%, var(--surface));
+  --folio-soft-overlay: color-mix(in srgb, var(--paper) 88%, transparent);
+  --folio-field-bg: #202825;
+  --folio-field-border: color-mix(in srgb, var(--accent) 20%, var(--line));
+  --folio-field-hover: var(--folio-surface-hover);
+  --folio-field-hover-border: color-mix(in srgb, var(--accent) 52%, var(--line));
+  --folio-picker-bg: var(--surface);
+  --folio-picker-border: var(--folio-field-border);
+  --folio-picker-active: var(--accent-light);
+  --folio-picker-shadow: var(--folio-floating-shadow);
+  --panel: var(--surface);
+  color-scheme: dark;
+}
+
+/* Body-level floating elements outside #app inherit theme tokens */
+body.theme-sepia {
+  --bg: #ede5d6; --paper: #f1e7d4; --surface: #faf3e5; --ink: #3f3124;
+  --muted: #7b6957; --line: #dccfb9; --accent: #7f5934; --accent-light: #ebdec8;
+  --folio-on-accent: #fffaf1; --folio-scroll-thumb: #c0ae95;
+  --folio-floating-shadow: 0 20px 54px rgba(52, 36, 18, .18), 0 4px 14px rgba(52, 36, 18, .07);
+}
+body.theme-dark {
+  --bg: #1a211f; --paper: #242b29; --surface: #28322f; --ink: #e2ebe5;
+  --muted: #98aa9f; --line: #374740; --accent: #95c5a5; --accent-light: #31453b;
+  --folio-on-accent: #16231c; --folio-scroll-thumb: #4b6156;
+  --folio-floating-shadow: 0 22px 60px rgba(0, 0, 0, .52), 0 4px 14px rgba(0, 0, 0, .26);
+}

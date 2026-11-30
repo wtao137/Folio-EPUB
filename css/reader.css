@@ -1,0 +1,248 @@
+/* ==========================================================================
+   Reader View, Pagination, Masks & Footer
+   ========================================================================== */
+
+.reader-view {
+  height: 100%; display: flex; flex-direction: column;
+  background: var(--folio-reading-paper); position: relative;
+}
+.reading-shell {
+  flex: 1; position: relative; min-height: 0;
+  background: var(--folio-reading-paper) !important;
+}
+.reader-frame {
+  width: 100%; height: 100%; border: 0; display: block; overflow: hidden;
+  background: var(--folio-reading-paper) !important;
+}
+.reader-frame.folio-staging-frame {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  opacity: 0; pointer-events: none; z-index: 0;
+}
+.reader-frame.folio-staging-frame:focus { outline: none; }
+
+.reader-progress {
+  height: 2px; width: 100%; position: absolute; top: 0; left: 0; z-index: 4;
+  background: color-mix(in srgb, var(--line) 45%, transparent);
+}
+.reader-progress-inner {
+  height: 100%; width: 0; background: var(--accent);
+  opacity: .72; transition: width .24s var(--ease-out);
+}
+
+/* Opaque outer page masks (must exactly match reading paper!) */
+.page-mask {
+  position: absolute; top: 2px; bottom: 0; z-index: 1; pointer-events: none;
+  background: var(--folio-reading-paper) !important;
+  box-shadow: none !important; border: 0 !important;
+}
+.page-mask-left { left: 0; }
+.page-mask-right { right: 0; }
+
+/* Multi-column hairline rules */
+.reader-view.two-column .reading-shell::after,
+.reader-view.three-column .reading-shell::before,
+.reader-view.three-column .reading-shell::after {
+  content: "" !important;
+  position: absolute; pointer-events: none; z-index: 2;
+  top: 11%; bottom: 11%; width: 1px;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--ink) 14%, transparent) 18%,
+    color-mix(in srgb, var(--ink) 14%, transparent) 82%,
+    transparent
+  );
+  opacity: .72; transform: translateX(-50%);
+}
+.reader-view.two-column .reading-shell::after,
+.reader-view.three-column .reading-shell::before { left: var(--folio-divider-one, 50%); }
+.reader-view.three-column .reading-shell::after { left: var(--folio-divider-two, 66.667%); }
+
+/* Quiet clickable margin turn targets */
+.edge-turn {
+  position: absolute; top: 2px; bottom: 0; z-index: 3; width: 0; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--accent); background: transparent; border-radius: 0;
+  touch-action: manipulation; user-select: none; -webkit-user-select: none;
+  transition: background-color var(--dur-fast);
+}
+.edge-turn-prev { left: 0; }
+.edge-turn-next { right: 0; }
+.edge-turn .icon { width: 16px; height: 16px; opacity: .22; transition: opacity var(--dur-fast); }
+.edge-turn:hover:not(:disabled), .edge-turn.folio-holding {
+  background: color-mix(in srgb, var(--accent-light) 36%, transparent);
+}
+.edge-turn:hover:not(:disabled) .icon, .edge-turn:focus-visible .icon { opacity: .82; }
+.edge-turn:disabled { opacity: .08; cursor: default; }
+
+/* Reader Bottom Footer */
+.reader-bottom {
+  height: 58px; flex: 0 0 58px;
+  display: grid;
+  grid-template-columns: minmax(48px, 1fr) minmax(0, max-content) minmax(48px, 1fr);
+  align-items: center;
+  column-gap: clamp(8px, 2vw, 18px);
+  padding: 0 clamp(14px, 3.2vw, 44px);
+  border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  background: var(--folio-reading-paper);
+  container: folio-reader-footer / inline-size;
+  transition: height var(--dur-med) var(--ease-out), opacity var(--dur-med) ease, border-color var(--dur-med) ease;
+}
+.reader-bottom .meta {
+  justify-self: start; min-width: 0; max-width: 100%;
+  display: flex; align-items: center; gap: 8px;
+  font-size: 11.5px; color: var(--muted);
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+#chapterInfo { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chapterInfo.folio-chapter-pending::after {
+  content: ""; display: inline-block; width: 7px; height: 7px;
+  margin-inline-start: 8px; vertical-align: 1px;
+  border: 1.5px solid var(--muted); border-right-color: transparent;
+  border-radius: 50%; animation: spin .7s linear infinite;
+}
+.note-back {
+  color: var(--accent); font-size: 11.5px; font-weight: var(--weight-semibold);
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 4px 7px; border-radius: 8px; white-space: nowrap;
+}
+.note-back:hover { background: var(--accent-light); }
+.reader-bottom .meta:has(#noteBack:not([hidden])) #chapterInfo { display: none; }
+
+.bottom-nav {
+  justify-self: center;
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 3px 5px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
+  background: color-mix(in srgb, var(--surface) 76%, var(--paper));
+  box-shadow: none;
+  max-width: 100%; min-width: 0;
+}
+.folio-history-controls {
+  display: flex; align-items: center; gap: 1px;
+  margin-right: 3px; padding-right: 5px;
+  border-right: 1px solid var(--line);
+}
+.page-btn, .folio-history-btn {
+  display: grid; place-items: center; flex: none;
+  width: 32px; height: 32px; border-radius: 50%;
+  color: var(--ink);
+  touch-action: manipulation; user-select: none; -webkit-user-select: none;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+.folio-history-btn { width: 28px; border-radius: 9px; color: var(--muted); }
+.page-btn:hover:not(:disabled), .page-btn.folio-holding,
+.folio-history-btn:hover:not(:disabled) {
+  background: var(--accent-light); color: var(--accent);
+}
+.page-indicator {
+  min-width: 56px; height: 32px; padding: 0 8px;
+  border-radius: 999px; font-size: 12px; font-weight: 600;
+  font-variant-numeric: tabular-nums; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+.page-indicator:hover { background: var(--accent-wash); color: var(--accent); }
+.page-jump-input {
+  width: 58px; height: 30px; padding: 0 6px; text-align: center;
+  border: 1.5px solid var(--accent); border-radius: 8px;
+  background: var(--surface); color: var(--ink);
+  font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+
+.reading-percent.folio-progress-trigger {
+  justify-self: end; width: max-content; max-width: 100%;
+  padding: 6px 10px; border-radius: 8px;
+  font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+  color: var(--muted); white-space: nowrap;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+.reading-percent.folio-progress-trigger:hover:not(:disabled) {
+  background: var(--accent-light); color: var(--accent);
+}
+
+/* ==========================================================================
+   Read-Aloud (TTS) Dock
+   ========================================================================== */
+
+.reader-view > .tts-dock {
+  position: relative; z-index: 4; flex: 0 0 auto;
+  width: min(760px, calc(100% - 28px)); max-width: 100%;
+  margin: 10px auto 12px;
+  padding: 9px 14px; min-height: 58px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 12px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: var(--folio-floating-shadow);
+  container: folio-narration / inline-size;
+}
+.tts-dock .primary {
+  display: flex; align-items: center; gap: 11px;
+  flex: 1 1 130px; min-width: 0;
+}
+.tts-dock .play {
+  width: 38px; height: 38px; flex: none;
+  display: grid; place-items: center; border-radius: 50%;
+  background: var(--accent); color: var(--folio-on-accent);
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 26%, transparent);
+  transition: background-color var(--dur-fast), transform var(--dur-fast), box-shadow var(--dur-fast);
+}
+.tts-dock .play:hover:not(:disabled) { background: var(--accent-hover); transform: scale(1.04); }
+.tts-dock .play[aria-pressed="true"] {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.tts-dock .tts-label { min-width: 0; }
+.tts-dock .tts-label strong {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12.5px; font-weight: var(--weight-semibold); color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tts-dock.is-speaking .tts-label strong::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent); flex: none;
+  animation: folio-pulse 1.5s ease-in-out infinite;
+}
+@keyframes folio-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .35; transform: scale(.78); }
+}
+.tts-dock .tts-label small {
+  display: block; font-size: 11px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tts-dock .tts-actions { display: flex; align-items: center; gap: 3px; flex: none; }
+.tts-dock .tts-actions .ibtn { width: 32px; height: 32px; border-radius: 8px; }
+.tts-dock .folio-return-to-speech {
+  width: auto !important; padding: 0 10px; font-size: 11.5px; font-weight: var(--weight-semibold);
+  background: var(--accent-light); color: var(--accent);
+}
+.tts-dock .tts-preferences {
+  display: flex; align-items: center; gap: 10px;
+  flex: 0 1 320px; min-width: 0;
+  padding-left: 10px; border-left: 1px solid var(--line);
+}
+.tts-dock .ratebox {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 11.5px; color: var(--muted); white-space: nowrap; flex: none;
+}
+.tts-dock .rate-pill {
+  min-width: 42px; height: 26px; padding: 0 7px;
+  border-radius: 99px; border: 1px solid var(--line);
+  background: var(--paper); color: var(--ink);
+  font-size: 11.5px; font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+.tts-dock .rate-pill:hover {
+  background: var(--accent-light); border-color: var(--folio-stroke-strong); color: var(--accent);
+}
+#ttsDock #quickRate { width: 68px; cursor: pointer; }
+#ttsDock .folio-quick-select-wrap { flex: 1 1 150px; min-width: 0; }
+#ttsDock .voice-quick {
+  width: 100%; height: 34px; padding: 0 28px 0 10px;
+  border: 1px solid var(--folio-field-border); border-radius: 9px;
+  background: var(--folio-field-bg); color: var(--ink);
+  font-size: 12px; font-weight: var(--weight-medium);
+}
