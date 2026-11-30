@@ -442,7 +442,7 @@
 
 /* Word Lookup Card */
 .word-card {
-  position: fixed; z-index: 1200; left: 12px; top: 12px;
+  position: fixed; z-index: 1200; left: 0; top: 0;
   width: min(404px, calc(100vw - 24px));
   height: clamp(280px, 46dvh, 430px); max-height: calc(100dvh - 20px);
   display: flex; flex-direction: column; overflow: hidden;
@@ -872,7 +872,14 @@ body:has(.app.folio-focus-mode) .toast { top: 16px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
     animation-duration: .01ms !important;
+  }
+  .spinner,
+  #chapterInfo.folio-chapter-pending::after {
+    animation: none !important;
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+    border-top-color: var(--accent);
   }
 }
 

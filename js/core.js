@@ -58,7 +58,14 @@ const safeParse=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key)
 const safeSave=(key,v)=>{try{localStorage.setItem(key,JSON.stringify(v));return true}catch(e){console.warn('Storage error',e);return false}};
 const escapeHTML=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function notify(message){const n=$('toast');n.textContent=message;n.classList.add('show');clearTimeout(state.toastTimer);state.toastTimer=setTimeout(()=>n.classList.remove('show'),3200)}
-function loading(show,message='Opening your book…'){$('loadingText').textContent=message;$('loading').hidden=!show}
+let folioLoadingTimer=0;
+function loading(show,message='Opening your book…'){
+ clearTimeout(folioLoadingTimer);folioLoadingTimer=0;
+ $('loadingText').textContent=message;
+ if(!show){$('loading').hidden=true;return;}
+ if(!$('loading').hidden)return;
+ folioLoadingTimer=setTimeout(()=>{folioLoadingTimer=0;$('loading').hidden=false},140);
+}
 // Read navigation state before mutating the chrome. Repeated refreshes of the
 // same page must not replace text nodes or toggle a disabled boundary twice.
 function folioSetDisabled(id,value){const el=$(id);if(el.disabled!==value)el.disabled=value;}

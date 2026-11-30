@@ -15,9 +15,9 @@ function setTheme(theme){
  // Note previews live outside the app to avoid being clipped by the reader.
  // Inherit the same live theme tokens rather than the root's Paper defaults.
  const palette=getComputedStyle($('app'));
- for(const id of ['folioNotePopup','toast','folioUpdateNotice']){
+ for(const id of ['folioWordCard','folioNotePopup','folioShortcuts','toast','folioUpdateNotice']){
   const element=$(id);if(!element)continue;
-  for(const key of ['--surface','--paper','--ink','--muted','--line','--accent','--accent-light','--folio-scroll-thumb','--folio-scroll-track','--folio-on-accent','--folio-modal-shadow','--folio-floating-shadow'])
+  for(const key of ['--surface','--paper','--ink','--muted','--line','--line-subtle','--accent','--accent-light','--folio-stroke-strong','--folio-surface-hover','--folio-scroll-thumb','--folio-scroll-track','--folio-on-accent','--folio-modal-shadow','--folio-floating-shadow'])
    element.style.setProperty(key,palette.getPropertyValue(key));
   element.style.colorScheme=effective==='dark'?'dark':'light';
  }
@@ -26,8 +26,11 @@ let folioLookupFontGeneration=0;
 function syncLookupFonts(){
  const en=EN_FONT_STACKS[state.settings.enFont]||EN_FONT_STACKS.Georgia;
  const zh=ZH_FONT_STACKS[state.settings.zhFont]||ZH_FONT_STACKS['Noto Serif SC'];
- $('app').style.setProperty('--folio-lookup-en-font',cssFontStack(en));
- $('app').style.setProperty('--folio-lookup-zh-font',cssFontStack(zh));
+ const enStack=cssFontStack(en),zhStack=cssFontStack(zh);
+ $('app').style.setProperty('--folio-lookup-en-font',enStack);
+ $('app').style.setProperty('--folio-lookup-zh-font',zhStack);
+ document.documentElement.style.setProperty('--folio-lookup-en-font',enStack);
+ document.documentElement.style.setProperty('--folio-lookup-zh-font',zhStack);
  let faces=document.getElementById('folioLookupFontFaces');
  if(!faces){faces=document.createElement('style');faces.id='folioLookupFontFaces';document.head.append(faces)}
  const embeddedFace=BUNDLED_EN_FONT_RULES[state.settings.enFont]||'';

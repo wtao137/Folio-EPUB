@@ -120,6 +120,7 @@ function positionWordCard(frameRect,wordRect){
  card.dataset.compact=String(view.height<=500);
  card.style.maxHeight=Math.max(1,view.height-2*edge)+'px';
  card.style.maxWidth=Math.max(1,view.width-2*edge)+'px';
+ card.style.left='0px';card.style.top='0px';
  const box=card.getBoundingClientRect(),w=box.width,h=box.height;
  const left=frameRect.left+wordRect.left,right=frameRect.left+wordRect.right;
  const top=frameRect.top+wordRect.top,bottom=frameRect.top+wordRect.bottom;
@@ -163,8 +164,8 @@ window.visualViewport?.addEventListener('scroll',folioClampWordCard,{passive:tru
 function hideWordCard(){
  wordLookup.trialOwner=null;wordLookup.id++;wordLookup.word='';wordLookup.surface='';wordLookup.loading=false;
  wordLookup.request?.abort?.();wordLookup.request=null;
- stopDictionaryAudio();folioSetEnhancedSettings(false);$('folioWordCard').hidden=true;
- $('folioWordCard').style.removeProperty('max-height');$('folioWordCard').style.removeProperty('max-width');delete $('folioWordCard').dataset.compact;
+ stopDictionaryAudio();folioSetEnhancedSettings(false);const card=$('folioWordCard');card.hidden=true;
+ card.style.removeProperty('visibility');card.style.removeProperty('left');card.style.removeProperty('top');card.style.removeProperty('max-height');card.style.removeProperty('max-width');delete card.dataset.compact;
 }
 function handleWordClick(event){
  if(folioVirtualTrial)return;
@@ -411,11 +412,12 @@ function showWordLookup(word,rect,sourceFrame=$('readerFrame')){
  folioSetEnhancedSettings(false);$('wordChineseJump').hidden=true;
  $('wordTitle').textContent=word;$('wordUSIPA').textContent='';$('wordUKIPA').textContent='';$('wordAudioInfo').textContent='';
  $('wordEnglishSection').innerHTML='';$('wordChineseSection').innerHTML='';$('wordDetail').scrollTop=0;
- $('folioWordCard').hidden=false;$('folioWordCard').scrollTop=0;
- const frame=sourceFrame.getBoundingClientRect();positionWordCard(frame,rect);
  const key=uapiKey(),cacheName=clean+'|'+(key?'enhanced':'basic'),cached=folioGetCachedWord(cacheName);
- if(cached){Object.assign(wordLookup,{word:cached.word,data:cached.data,loading:false});renderWordLookup();return}
+ if(cached)Object.assign(wordLookup,{word:cached.word,data:cached.data,loading:false});
+ const card=$('folioWordCard');card.style.visibility='hidden';card.hidden=false;card.scrollTop=0;
  renderWordLookup();
+ const frame=sourceFrame.getBoundingClientRect();positionWordCard(frame,rect);card.style.visibility='';
+ if(cached)return;
  const signal=wordLookup.request.signal;
  const render=()=>{if(id===wordLookup.id&&!signal.aborted)renderWordLookup()};
  const tryCandidate=async index=>{

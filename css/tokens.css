@@ -184,13 +184,21 @@
 /* Body-level floating elements outside #app inherit theme tokens */
 body.theme-sepia {
   --bg: #ede5d6; --paper: #f1e7d4; --surface: #faf3e5; --ink: #3f3124;
-  --muted: #7b6957; --line: #dccfb9; --accent: #7f5934; --accent-light: #ebdec8;
-  --folio-on-accent: #fffaf1; --folio-scroll-thumb: #c0ae95;
+  --muted: #7b6957; --line: #dccfb9; --line-subtle: #e6dac6;
+  --accent: #7f5934; --accent-light: #ebdec8;
+  --folio-on-accent: #fffaf1; --folio-reading-paper: #f1e7d4; --folio-scroll-thumb: #c0ae95;
+  --folio-stroke-strong: color-mix(in srgb, var(--accent) 30%, var(--line));
+  --folio-outline: color-mix(in srgb, var(--accent) 20%, transparent);
+  --folio-surface-hover: color-mix(in srgb, var(--accent) 6%, var(--surface));
   --folio-floating-shadow: 0 20px 54px rgba(52, 36, 18, .18), 0 4px 14px rgba(52, 36, 18, .07);
 }
 body.theme-dark {
   --bg: #1a211f; --paper: #242b29; --surface: #28322f; --ink: #e2ebe5;
-  --muted: #98aa9f; --line: #374740; --accent: #95c5a5; --accent-light: #31453b;
-  --folio-on-accent: #16231c; --folio-scroll-thumb: #4b6156;
+  --muted: #98aa9f; --line: #374740; --line-subtle: #2e3b35;
+  --accent: #95c5a5; --accent-light: #31453b;
+  --folio-on-accent: #16231c; --folio-reading-paper: #242b29; --folio-scroll-thumb: #4b6156;
+  --folio-stroke-strong: color-mix(in srgb, var(--accent) 32%, var(--line));
+  --folio-outline: color-mix(in srgb, var(--accent) 22%, transparent);
+  --folio-surface-hover: color-mix(in srgb, var(--accent) 8%, var(--surface));
   --folio-floating-shadow: 0 22px 60px rgba(0, 0, 0, .52), 0 4px 14px rgba(0, 0, 0, .26);
 }

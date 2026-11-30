@@ -751,7 +751,7 @@ function hideNotePopup(){
 }
 function folioClearNotePopupContent(){
  const p=$('folioNotePopup');p.hidden=true;
- p.style.removeProperty('max-width');p.style.removeProperty('--folio-note-visible-height');
+ p.style.removeProperty('visibility');p.style.removeProperty('left');p.style.removeProperty('top');p.style.removeProperty('max-width');p.style.removeProperty('--folio-note-visible-height');
  const text=$('folioNoteText');if(text.hasChildNodes())text.replaceChildren();
 }
 const FOLIO_NOTE_CACHE_MAX_BYTES=(FOLIO_LOW_MEMORY?1:4)*1024*1024;
@@ -894,6 +894,7 @@ function positionNotePopup(anchor){
  const gap=11,pad=Math.min(12,Math.max(0,(Math.min(view.width,view.height)-1)/2));
  p.style.maxWidth=Math.max(1,view.width-2*pad)+'px';
  p.style.setProperty('--folio-note-visible-height',Math.max(1,view.height-2*pad)+'px');
+ p.style.left='0px';p.style.top='0px';
  const {left:x,top:yTop,bottom:yBottom,right:xEnd}=rect,w=p.offsetWidth,h=p.offsetHeight;
  const clampX=v=>clamp(v,view.left+pad,Math.max(view.left+pad,view.right-w-pad));
  const clampY=v=>clamp(v,view.top+pad,Math.max(view.top+pad,view.bottom-h-pad));
@@ -945,8 +946,8 @@ async function openNotePreview(a){
   const marker=a.textContent.trim().replace(/[\[\]]/g,'').slice(0,15);
   $('folioNoteLabel').textContent=label+(marker?' · '+marker:'');
   const host=$('folioNoteText');host.replaceChildren(...content.childNodes);
-  const popup=$('folioNotePopup');popup.hidden=false;popup.scrollTop=0;notePreview.link=a;
-  if(!positionNotePopup(a)){notePreview.link=null;folioClearNotePopupContent();return false;}if(mediaContext.jobs.length)void folioLoadNoteMedia(mediaContext,a,book).catch(err=>console.warn('Cannot load note illustrations',err));return true;
+  const popup=$('folioNotePopup');popup.style.visibility='hidden';popup.hidden=false;popup.scrollTop=0;notePreview.link=a;
+  if(!positionNotePopup(a)){notePreview.link=null;folioClearNotePopupContent();return false;}popup.style.visibility='';if(mediaContext.jobs.length)void folioLoadNoteMedia(mediaContext,a,book).catch(err=>console.warn('Cannot load note illustrations',err));return true;
  }catch(err){console.warn('Cannot preview EPUB note',err);return false}
  finally{if(token===notePreview.request){
   notePreview.pending=null;

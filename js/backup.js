@@ -365,6 +365,7 @@ function folioShowLibraryPicker(id){
    folioSyncLibraryPickers();
   });
  }
+ menu.style.visibility='hidden';
  $('app').append(menu);trigger.setAttribute('aria-expanded','true');
  folioOpenLibraryPicker={select,trigger,menu};
  try{
@@ -378,6 +379,7 @@ function folioShowLibraryPicker(id){
   menu.style.left=placement.left+'px';
   menu.style.top=placement.top+'px';
   menu.style.maxHeight=placement.maxHeight+'px';
+  menu.style.visibility='';
  }catch(error){folioCloseLibraryPicker(true);return}
  const current=menu.querySelector('[aria-selected="true"]:not(:disabled)')||menu.querySelector('[role="option"]:not(:disabled)');
  folioFocusLibraryOption(menu,current);
