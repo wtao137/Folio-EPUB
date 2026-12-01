@@ -1,11 +1,50 @@
 'use strict';
 // v10: Inflection-aware word lookup, while keeping the original clicked word.
 const wordLookup={id:0,word:'',surface:'',data:null,vocab:null,audio:null,cache:new Map(),request:null,candidates:[]};
-// Keep successful definitions in a small, session-only LRU. A failed lookup
-// must not remain cached after the reader reconnects; the cache should also
-// not grow indefinitely during a long reading session.
-const FOLIO_WORD_CACHE_LIMIT=128,FOLIO_WORD_CACHE_TTL=30*60*1000;
+// Persistent + in-memory LRU dictionary cache so looked-up words open in 0 ms
+// across reloads, while failed lookups are never cached.
+const FOLIO_WORD_CACHE_KEY='folio_word_cache_v1';
+const FOLIO_WORD_CACHE_LIMIT=256,FOLIO_WORD_CACHE_TTL=7*24*60*60*1000;
+let folioWordCacheLoaded=false,folioWordCacheSaveTimer=0;
+function folioLoadWordCache(){
+ if(folioWordCacheLoaded)return;
+ folioWordCacheLoaded=true;
+ try{
+  const raw=localStorage.getItem(FOLIO_WORD_CACHE_KEY);
+  if(!raw)return;
+  const arr=JSON.parse(raw);
+  if(!Array.isArray(arr))return;
+  const now=Date.now();
+  for(const item of arr){
+   if(!item||typeof item.k!=='string'||typeof item.w!=='string'||!item.d||!Number.isFinite(item.t)||item.t<=now)continue;
+   if(!((item.d.en||[]).length||(item.d.zh||[]).length))continue;
+   wordLookup.cache.set(item.k,{word:item.w,data:item.d,expiresAt:item.t});
+  }
+  while(wordLookup.cache.size>FOLIO_WORD_CACHE_LIMIT)wordLookup.cache.delete(wordLookup.cache.keys().next().value);
+ }catch{}
+}
+function folioScheduleWordCacheSave(){
+ if(folioWordCacheSaveTimer)return;
+ folioWordCacheSaveTimer=setTimeout(()=>{
+  folioWordCacheSaveTimer=0;
+  try{
+   const compact=[];
+   for(const [k,v] of wordLookup.cache){
+    const d=v.data||{};
+    compact.push({k,w:v.word,t:v.expiresAt,d:{
+     en:(d.en||[]).slice(0,12),zh:(d.zh||[]).slice(0,4),
+     usIPA:d.usIPA||'',ukIPA:d.ukIPA||'',usAudio:d.usAudio||'',ukAudio:d.ukAudio||'',
+     enSource:d.enSource||'',zhSource:d.zhSource||''
+    }});
+   }
+   let json=JSON.stringify(compact);
+   while(json.length>180000&&compact.length>16){compact.shift();json=JSON.stringify(compact);}
+   localStorage.setItem(FOLIO_WORD_CACHE_KEY,json);
+  }catch{}
+ },400);
+}
 function folioGetCachedWord(key,now=Date.now()){
+ folioLoadWordCache();
  const item=wordLookup.cache.get(key);
  if(!item)return null;
  if(!Number.isFinite(item.expiresAt)||item.expiresAt<=now){wordLookup.cache.delete(key);return null}
@@ -13,11 +52,13 @@ function folioGetCachedWord(key,now=Date.now()){
  return item;
 }
 function folioCacheWord(key,word,data,now=Date.now()){
+ folioLoadWordCache();
  if(!((data?.en||[]).length||(data?.zh||[]).length))return false;
  wordLookup.cache.delete(key);
  wordLookup.cache.set(key,{word,data,expiresAt:now+FOLIO_WORD_CACHE_TTL});
  while(wordLookup.cache.size>FOLIO_WORD_CACHE_LIMIT)
   wordLookup.cache.delete(wordLookup.cache.keys().next().value);
+ folioScheduleWordCacheSave();
  return true;
 }
 const irregularForms={
@@ -177,6 +218,7 @@ window.visualViewport?.addEventListener('resize',folioClampWordCard,{passive:tru
 window.visualViewport?.addEventListener('scroll',folioClampWordCard,{passive:true});
 function hideWordCard(){
  wordLookup.trialOwner=null;wordLookup.source=null;wordLookup.bookNoteAnchor=null;wordLookup.id++;wordLookup.word='';wordLookup.surface='';wordLookup.loading=false;
+ wordLookup.detachJob?.();wordLookup.detachJob=null;
  wordLookup.request?.abort?.();wordLookup.request=null;
  stopDictionaryAudio();
  const bookNote=$('wordBookNoteSection');if(bookNote){bookNote.hidden=true;bookNote.replaceChildren();}
@@ -412,10 +454,143 @@ function renderWordLookup(){
  $('wordUK').title=!preferBrowser&&entry.ukAudio?'Recorded UK pronunciation · '+(entry.enSource||'dictionary'):'UK pronunciation using your browser voice';
 }
 function hasWordResult(){const d=wordLookup.data||{};return !!((d.en||[]).length||(d.zh||[]).length)}
+// Parallel speculative lookup pipeline shared between pointerdown prefetch and
+// showWordLookup(). Races primary dictionaryapi.dev + fast Datamuse + top lemma
+// concurrently so inflected words never pay a serial 2x-3x round-trip waterfall,
+// while preserving strict exact-word precedence (e.g. "goods" stays "goods").
+const folioWordInFlight=new Map();
+function folioStartWordPipeline(clean){
+ const existing=folioWordInFlight.get(clean);
+ if(existing)return existing;
+ const candidates=wordCandidates(clean);
+ const controller=new AbortController(),signal=controller.signal;
+ const job={
+  clean,word:clean,data:{en:[],zh:[]},enQuality:0,done:false,
+  controller,listeners:new Set(),
+  notify(){for(const fn of this.listeners){try{fn(this)}catch{}}}
+ };
+ folioWordInFlight.set(clean,job);
+ while(folioWordInFlight.size>4){
+  const oldestKey=folioWordInFlight.keys().next().value;
+  if(oldestKey===clean)break;
+  const old=folioWordInFlight.get(oldestKey);
+  if(old&&!old.listeners.size){old.controller.abort();folioWordInFlight.delete(oldestKey);}
+  else break;
+ }
+ const merge=(res,type,matchedWord,quality=0)=>{
+  if(!res||signal.aborted)return false;
+  const prev=job.data;
+  if(type==='zh'){
+   if(!(res.zh?.length||res.usIPA||res.ukIPA))return false;
+   job.data={...prev,zh:res.zh?.length?res.zh:prev.zh,zhSource:res.zh?.length?res.zhSource:prev.zhSource,usIPA:prev.usIPA||res.usIPA,ukIPA:prev.ukIPA||res.ukIPA};
+   job.notify();return true;
+  }
+  const hasEn=!!res.en?.length;
+  const hasMeta=!!(res.usIPA||res.ukIPA||res.usAudio||res.ukAudio);
+  if(!hasEn&&!hasMeta)return false;
+  const upgradeEn=hasEn&&quality>job.enQuality;
+  if(upgradeEn){job.enQuality=quality;if(matchedWord)job.word=matchedWord;}
+  job.data={
+   ...prev,
+   en:upgradeEn?res.en:prev.en,
+   enSource:upgradeEn?res.enSource:prev.enSource,
+   usIPA:upgradeEn?(res.usIPA||prev.usIPA):(prev.usIPA||res.usIPA),
+   ukIPA:upgradeEn?(res.ukIPA||prev.ukIPA):(prev.ukIPA||res.ukIPA),
+   usAudio:upgradeEn?(res.usAudio||prev.usAudio):(prev.usAudio||res.usAudio),
+   ukAudio:upgradeEn?(res.ukAudio||prev.ukAudio):(prev.ukAudio||res.ukAudio)
+  };
+  job.notify();return upgradeEn;
+ };
+ const fetchDict=cand=>fetchJSON('https://api.dictionaryapi.dev/api/v2/entries/en/'+encodeURIComponent(cand),signal,{},2600)
+  .then(r=>normalizeEnglishDictionary(r)).catch(()=>null);
+ const fetchDm=cand=>fetchJSON('https://api.datamuse.com/words?sp='+encodeURIComponent(cand)+'&md=dr&ipa=1&max=3',signal,{},2000)
+  .then(r=>normalizeDatamuse(r,cand)).catch(()=>null);
+ const fetchEnglish=async()=>{
+  const c0=candidates[0],c1=candidates[1];
+  // Launch exact-word rich dictionary + fast Datamuse + speculative top lemma in parallel.
+  const p0Dict=fetchDict(c0).then(res=>{if(res)merge(res,'en',c0,3);return res;});
+  const p0Dm=fetchDm(c0).then(res=>{if(res&&job.enQuality<3)merge(res,'en',c0,1);return res;});
+  // Buffer candidate[1] (e.g. "holler" for "hollers") until candidate[0] finishes
+  // so exact words like "goods" never get overwritten by "good".
+  const p1Dict=c1?fetchDict(c1):Promise.resolve(null);
+  const p1Dm=c1?fetchDm(c1):Promise.resolve(null);
+  await Promise.allSettled([p0Dict,p0Dm]);
+  if(signal.aborted||job.enQuality>=1)return;
+  // Exact word returned nothing -> promote already-in-flight top lemma with zero extra RTT!
+  if(c1){
+   const r1Dict=await p1Dict;
+   if(!signal.aborted&&r1Dict?.en?.length){merge(r1Dict,'en',c1,2);return;}
+   const r1Dm=await p1Dm;
+   if(!signal.aborted&&r1Dm?.en?.length){merge(r1Dm,'en',c1,1);return;}
+  }
+  for(let i=2;i<Math.min(candidates.length,5);i++){
+   if(signal.aborted||job.enQuality>=1)return;
+   const cand=candidates[i];
+   const [rd,rm]=await Promise.all([fetchDict(cand),fetchDm(cand)]);
+   if(signal.aborted)return;
+   if(rd?.en?.length){merge(rd,'en',cand,2);return;}
+   if(rm?.en?.length){merge(rm,'en',cand,1);return;}
+  }
+ };
+ const fetchChinese=async()=>{
+  for(let i=0;i<Math.min(candidates.length,2);i++){
+   if(signal.aborted)return;
+   const cand=candidates[i];
+   try{
+    const r=await folioChineseDictionaryJSON(cand,signal);
+    const norm=normalize3325(r);
+    if(norm.zh.length){merge(norm,'zh',cand);return;}
+   }catch{return;}
+  }
+ };
+ void Promise.allSettled([fetchEnglish(),fetchChinese()]).then(()=>{
+  job.done=true;
+  if(folioWordInFlight.get(clean)===job)folioWordInFlight.delete(clean);
+  if(!signal.aborted)folioCacheWord(clean,job.word,job.data);
+  job.notify();
+ });
+ return job;
+}
+function folioPrefetchWord(rawWord){
+ if(!rawWord||!state.book)return;
+ const clean=String(rawWord).toLowerCase().replace(/\u2019/g,"'");
+ if(!/^[a-z][a-z'-]{1,63}$/.test(clean))return;
+ if(folioGetCachedWord(clean)||folioWordInFlight.has(clean))return;
+ folioStartWordPipeline(clean);
+}
+// Give online dictionary lookups a free ~80-150ms head start between pointerdown
+// and click without opening the card until click actually commits.
+function folioPrefetchWordFromPointerDown(event){
+ if(folioVirtualTrial||!state.book||event.button!==0||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;
+ const wordLink=event.target?.closest?.('a[data-folio-word-ref]');
+ if(wordLink){
+  const base=typeof folioLinkBaseText==='function'?folioLinkBaseText(wordLink):'';
+  if(base)folioPrefetchWord(base);
+  return;
+ }
+ const ruby=event.target?.closest?.('ruby');
+ if(ruby&&!ruby.closest('a,code,pre,script,style,[hidden]')){
+  const base=typeof folioLinkBaseText==='function'?folioLinkBaseText(ruby):'';
+  if(base)folioPrefetchWord(base);
+  return;
+ }
+ if(event.target?.closest?.('a,button,input,textarea,select,option,code,pre,svg,math,[contenteditable]'))return;
+ const doc=$('readerFrame').contentDocument;if(!doc)return;
+ const pt=doc.caretPositionFromPoint?.(event.clientX,event.clientY)||doc.caretRangeFromPoint?.(event.clientX,event.clientY);
+ const node=pt?.offsetNode||pt?.startContainer,offset=pt?.offset??pt?.startOffset;
+ if(!node||node.nodeType!==3||node.parentElement?.closest('a,code,pre,rt,rp,script,style,[hidden]'))return;
+ const text=node.nodeValue||'';
+ for(const match of text.matchAll(wordRx)){
+  if(offset>=match.index&&offset<=match.index+match[0].length){
+   folioPrefetchWord(match[0]);
+   return;
+  }
+ }
+}
 function showWordLookup(word,rect,sourceFrame=$('readerFrame'),opts={}){
  if(typeof folioHideSelectionBar==='function')folioHideSelectionBar();
  const clean=word.toLowerCase(),candidates=wordCandidates(clean);wordLookup.id++;const id=wordLookup.id;
- wordLookup.request?.abort?.();wordLookup.request=new AbortController();
+ wordLookup.detachJob?.();wordLookup.detachJob=null;
  wordLookup.surface=clean;wordLookup.word=clean;wordLookup.data={en:[],zh:[]};wordLookup.candidates=candidates;wordLookup.loading=true;
  wordLookup.source=opts?.sourceEl?{el:opts.sourceEl,node:opts.sourceNode||null,offset:opts.sourceOffset||0}:null;
  wordLookup.bookNoteAnchor=opts?.bookNoteAnchor||null;
@@ -428,13 +603,12 @@ function showWordLookup(word,rect,sourceFrame=$('readerFrame'),opts={}){
  $('wordEnglishSection').innerHTML='';$('wordChineseSection').innerHTML='';$('wordDetail').scrollTop=0;
  // Populate the book's own glossary note synchronously when cached so the card
  // opens immediately with zero height jump or async delay.
- let syncBookNote=false;
  if(opts?.bookNoteAnchor&&bookNote){
   const instant=typeof folioResolveWordLinkNoteSync==='function'?folioResolveWordLinkNoteSync(opts.bookNoteAnchor):null;
   if(instant){
    const h=document.createElement('h4');h.textContent='In this book';
    bookNote.replaceChildren(h,...instant.content.childNodes);
-   bookNote.hidden=false;syncBookNote=true;
+   bookNote.hidden=false;
   }else if(typeof folioResolveWordLinkNote==='function'){
    void folioResolveWordLinkNote(opts.bookNoteAnchor).then(resolved=>{
     if(!resolved||id!==wordLookup.id||$('folioWordCard').hidden||!bookNote)return;
@@ -445,70 +619,31 @@ function showWordLookup(word,rect,sourceFrame=$('readerFrame'),opts={}){
    }).catch(()=>{});
   }
  }
- const cacheName=clean,cached=folioGetCachedWord(cacheName);
- if(cached)Object.assign(wordLookup,{word:cached.word,data:cached.data,loading:false});
- const card=$('folioWordCard');
- card.classList.remove('is-open');card.style.visibility='hidden';card.hidden=false;card.scrollTop=0;
+ const cached=folioGetCachedWord(clean);
+ const existingJob=!cached?folioWordInFlight.get(clean):null;
+ if(cached){
+  Object.assign(wordLookup,{word:cached.word,data:cached.data,loading:false});
+ }else if(existingJob){
+  Object.assign(wordLookup,{word:existingJob.word,data:existingJob.data,loading:!existingJob.done});
+ }
+ const card=$('folioWordCard'),wasHidden=card.hidden;
+ if(wasHidden){card.classList.remove('is-open');card.style.visibility='hidden';card.hidden=false;}
+ card.scrollTop=0;
  renderWordLookup();
  const frame=sourceFrame.getBoundingClientRect();positionWordCard(frame,rect);
- card.style.visibility='';card.classList.add('is-open');
+ if(wasHidden){card.style.visibility='';card.classList.add('is-open');}
  if(cached)return;
- const signal=wordLookup.request.signal;
- const render=()=>{if(id===wordLookup.id&&!signal.aborted)renderWordLookup()};
- const apply=(res,type,matchedWord)=>{
-  if(id!==wordLookup.id||signal.aborted||!res)return;
-  const prev=wordLookup.data||{};
-  if(type==='zh'){
-   if(!(res.zh?.length||res.usIPA||res.ukIPA))return;
-   wordLookup.data={...prev,zh:res.zh?.length?res.zh:prev.zh,zhSource:res.zh?.length?res.zhSource:prev.zhSource,usIPA:prev.usIPA||res.usIPA,ukIPA:prev.ukIPA||res.ukIPA};
-  }else if(type==='en'){
-   if(!(res.en?.length||res.usIPA||res.ukIPA||res.usAudio||res.ukAudio))return;
-   if(matchedWord&&!prev.en?.length)wordLookup.word=matchedWord;
-   wordLookup.data={...prev,en:res.en?.length?res.en:prev.en,enSource:res.en?.length?res.enSource:prev.enSource,usIPA:prev.usIPA||res.usIPA,ukIPA:prev.ukIPA||res.ukIPA,usAudio:prev.usAudio||res.usAudio,ukAudio:prev.ukAudio||res.ukAudio};
-  }else if(type==='datamuse'&&!prev.en?.length){
-   if(!res.en?.length)return;
-   if(matchedWord)wordLookup.word=matchedWord;
-   wordLookup.data={...prev,en:res.en,enSource:res.enSource,usIPA:prev.usIPA||res.usIPA};
-  }
-  render();
+ const job=existingJob||folioStartWordPipeline(clean);
+ const onUpdate=j=>{
+  if(id!==wordLookup.id||$('folioWordCard').hidden)return;
+  wordLookup.word=j.word;
+  wordLookup.data=j.data;
+  wordLookup.loading=!j.done;
+  renderWordLookup();
  };
- // Decouple English and Chinese lookups so a slow or unreachable Chinese endpoint
- // never blocks English definitions or lemma fallback (e.g. trying -> try).
- const fetchEnglish=async()=>{
-  for(let i=0;i<candidates.length;i++){
-   if(signal.aborted||id!==wordLookup.id)return;
-   const cand=candidates[i];
-   try{
-    const r=await fetchJSON('https://api.dictionaryapi.dev/api/v2/entries/en/'+encodeURIComponent(cand),signal,{},2800);
-    const norm=normalizeEnglishDictionary(r);
-    if(norm.en.length){apply(norm,'en',cand);return;}
-    apply(norm,'en',cand);
-   }catch{}
-   if(signal.aborted||id!==wordLookup.id)return;
-   try{
-    const dm=await fetchJSON('https://api.datamuse.com/words?sp='+encodeURIComponent(cand)+'&md=dr&ipa=1&max=3',signal,{},2400);
-    const norm=normalizeDatamuse(dm,cand);
-    if(norm.en.length){apply(norm,'datamuse',cand);return;}
-   }catch{}
-  }
- };
- const fetchChinese=async()=>{
-  for(let i=0;i<Math.min(candidates.length,3);i++){
-   if(signal.aborted||id!==wordLookup.id)return;
-   const cand=candidates[i];
-   try{
-    const r=await folioChineseDictionaryJSON(cand,signal);
-    const norm=normalize3325(r);
-    if(norm.zh.length){apply(norm,'zh',cand);return;}
-   }catch{return;}
-  }
- };
- void Promise.allSettled([fetchEnglish(),fetchChinese()]).then(()=>{
-  if(signal.aborted||id!==wordLookup.id)return;
-  wordLookup.loading=false;
-  folioCacheWord(cacheName,wordLookup.word,wordLookup.data);
-  render();
- });
+ job.listeners.add(onUpdate);
+ wordLookup.detachJob=()=>job.listeners.delete(onUpdate);
+ if(job.done)onUpdate(job);
 }
 function folioJumpToChineseDefinition(){
  const card=$('folioWordCard'),section=$('wordChineseSection');if(!section.textContent.trim())return;

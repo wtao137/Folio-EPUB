@@ -397,7 +397,7 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
  /* Theme-aware ruby gloss contrast & vertical breathing room for Word Wise / furigana. */
  body :is(p,li,dd,blockquote):has(ruby rt){line-height:max(${s.lineHeight},2.05)!important;}
  body ruby{ruby-position:over;ruby-align:center;vertical-align:baseline!important;}
- body ruby rt{color:${secondary}!important;line-height:1.15!important;user-select:none;-webkit-user-select:none;}
+ body ruby rt{font-family:${zhStack}!important;color:${secondary}!important;line-height:1.15!important;user-select:none;-webkit-user-select:none;}
  body .folio-jump-target{
    background:color-mix(in srgb,${link} 16%,transparent)!important;
    border-radius:6px;
@@ -666,6 +666,7 @@ function repairReaderBlockContrast(doc,blocks=null){
 // continue to use updateReaderTheme() and its full safety checks.
 function updateReaderTone(){
  if(!state.book)return;
+ folioDiscardSuspendedReader?.();
  const doc=$('readerFrame').contentDocument;
  if(!doc)return;
  if(folioIsFixedPage(doc)){
@@ -679,7 +680,7 @@ function updateReaderTone(){
  if(style.textContent!==layout)style.textContent=layout;
  repairReaderBlockContrast(doc);
 }
-function updateReaderTheme(immediate=false){if(!state.book)return;const doc=$('readerFrame').contentDocument;if(!doc)return;
+function updateReaderTheme(immediate=false){if(!state.book)return;folioDiscardSuspendedReader?.();const doc=$('readerFrame').contentDocument;if(!doc)return;
  if(folioIsFixedPage(doc)){
   const tone=folioEffectiveTheme();
   const paper=tone==='dark'?'#242b29':tone==='sepia'?'#f1e7d4':'#fbfaf7';
@@ -1260,9 +1261,11 @@ async function openNotePreview(a){
    btn.addEventListener('click',()=>folioOpenWordLookupFromAnchor(a));
    bar.append(btn);host.append(bar);
   }
-  const popup=$('folioNotePopup');popup.classList.remove('is-open');popup.style.visibility='hidden';popup.hidden=false;popup.scrollTop=0;notePreview.link=a;
+  const popup=$('folioNotePopup'),wasHidden=popup.hidden;
+  if(wasHidden){popup.classList.remove('is-open');popup.style.visibility='hidden';popup.hidden=false;}
+  popup.scrollTop=0;notePreview.link=a;
   if(!positionNotePopup(a)){notePreview.link=null;folioClearNotePopupContent();return false;}
-  popup.style.visibility='';popup.classList.add('is-open');
+  if(wasHidden){popup.style.visibility='';popup.classList.add('is-open');}
   if(mediaContext.jobs.length)void folioLoadNoteMedia(mediaContext,a,book).catch(err=>console.warn('Cannot load note illustrations',err));
   return true;
  }catch(err){console.warn('Cannot preview EPUB note',err);return false}
@@ -1440,13 +1443,73 @@ function prepareChapterStage(packet){
   frame.srcdoc=html;
  });
 }
-function commitChapterStage(frame){
+// Suspended live-frame stack: when jumping into a temporary detached glossary
+// or footnote section, keep the active chapter's already-paginated, Knuth-Plass-
+// typeset iframe parked in DOM so returning (< Back to text or ↩) is instant
+// without re-parsing, re-typesetting, or re-paginating.
+let folioSuspendedReader=null;
+function folioDiscardSuspendedReader(){
+ if(!folioSuspendedReader)return;
+ const old=folioSuspendedReader;folioSuspendedReader=null;
+ try{folioChapterMediaObservers.get(old.frame.contentDocument)?.abort();}catch{}
+ try{old.frame.remove();}catch{}
+}
+function folioResumeSuspendedReader(targetChapter,targetHash=''){
+ const s=folioSuspendedReader;
+ if(!s)return false;
+ const active=$('readerFrame');
+ const valid=Boolean(
+  active&&s.frame?.isConnected&&s.frame.contentDocument?.body&&
+  s.book===state.book&&s.loadToken===state.loadToken&&s.chapter===targetChapter&&
+  s.styleKey===readerStyleMemo.key&&
+  Math.abs(s.width-active.clientWidth)<=1&&Math.abs(s.height-active.clientHeight)<=1
+ );
+ folioSuspendedReader=null;
+ if(!valid){
+  try{folioChapterMediaObservers.get(s.frame.contentDocument)?.abort();}catch{}
+  try{s.frame.remove();}catch{}
+  return false;
+ }
+ folioCancelScheduledPagination();
+ cancelPendingChapterStage();
+ folioHideSelectionBar?.();
+ hideNotePopup();
+ if(!$('folioWordCard').hidden)hideWordCard();
+ const token=++state.renderToken;
+ try{folioChapterMediaObservers.get(active.contentDocument)?.abort();}catch{}
+ active.remove();
+ s.frame.id='readerFrame';
+ s.frame.title='EPUB chapter';
+ s.frame.inert=false;
+ s.frame.removeAttribute('aria-hidden');
+ s.frame.classList.remove('folio-suspended-frame');
+ state.chapter=s.chapter;
+ state.paging={...s.paging};
+ state.readingAnchor=s.readingAnchor;
+ $('chapterInfo').textContent=`Chapter ${state.chapter+1} / ${state.spine.length}`;
+ const doc=s.frame.contentDocument;
+ setReadMode(!$('ttsDock').hidden);
+ folioObserveChapterMedia(doc,token);
+ if(targetHash){
+  const node=doc.getElementById(targetHash)||doc.getElementsByName(targetHash)?.[0];
+  if(node){goToElement(node);folioFlashJumpTarget?.(node);}
+ }else{
+  updateProgressUI(pageFraction(),overallProgress(state.chapter,pageFraction()));
+ }
+ renderTOC();setButtonState();saveProgress();
+ return true;
+}
+function commitChapterStage(frame,suspendPrior=false){
  if(pendingChapterStage?.frame!==frame)return false;
  if(!$('folioWordCard').hidden)hideWordCard();
  folioCancelScheduledPagination();
  const prior=$('readerFrame');
- folioChapterMediaObservers.get(prior.contentDocument)?.abort();
- folioSetPageIndexPending(prior.contentDocument,false);
+ const canSuspend=Boolean(suspendPrior&&!folioSuspendedReader&&prior&&state.book&&state.chapter>=0&&!state.spine[state.chapter]?.folioDetached&&!folioChapterMountJob);
+ if(!canSuspend){
+  if(!suspendPrior)folioDiscardSuspendedReader();
+  folioChapterMediaObservers.get(prior.contentDocument)?.abort();
+  folioSetPageIndexPending(prior.contentDocument,false);
+ }
  // A held key may originate in the old iframe. Transfer keyboard focus to the
  // new frame only for that active reading interaction, never for a mouse turn.
  const restoreKeyFocus=!!folioHeldNav.key&&document.activeElement===prior;
@@ -1457,7 +1520,18 @@ function commitChapterStage(frame){
  frame.classList.remove('folio-staging-frame');
  frame.style.removeProperty('content-visibility');
  pendingChapterStage=null;
- prior.remove();
+ if(canSuspend){
+  prior.inert=true;
+  prior.setAttribute('aria-hidden','true');
+  prior.classList.add('folio-suspended-frame');
+  folioSuspendedReader={
+   frame:prior,book:state.book,loadToken:state.loadToken,
+   chapter:state.chapter,paging:{...state.paging},readingAnchor:state.readingAnchor,
+   styleKey:readerStyleMemo.key,width:frame.clientWidth,height:frame.clientHeight
+  };
+ }else{
+  prior.remove();
+ }
  if(restoreKeyFocus)frame.focus({preventScroll:true});
  // The web font often finishes in the hidden staging iframe. Refresh the
  // visible status after it becomes the active reader frame.

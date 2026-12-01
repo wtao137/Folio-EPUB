@@ -18,7 +18,12 @@
   position: absolute; inset: 0; width: 100%; height: 100%;
   opacity: 0; pointer-events: none; z-index: 0;
 }
-.reader-frame.folio-staging-frame:focus { outline: none; }
+.reader-frame.folio-suspended-frame {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  visibility: hidden; pointer-events: none; z-index: -1;
+}
+.reader-frame.folio-staging-frame:focus,
+.reader-frame.folio-suspended-frame:focus { outline: none; }
 
 .reader-progress {
   height: 2px; width: 100%; position: absolute; top: 0; left: 0; z-index: 4;

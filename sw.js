@@ -1,28 +1,28 @@
 // Folio app shell. Books live in IndexedDB and never enter Cache Storage.
-const VERSION='v97.4-folio-snappy';
+const VERSION='v97.5-folio-fluid';
 const PREFIX='folio-shell:'+encodeURIComponent(self.registration.scope)+':';
 const CACHE=PREFIX+VERSION;
 // Release-time SRI pins: an incomplete or mixed deployment cannot install.
 const INTEGRITY={
- "./index.html": "sha256-RS/53CbXNRTAFwdnBfV9KJ/jO4w8B7S7JTBRMn54kCk=",
+ "./index.html": "sha256-zTbjnv1KebnFDXvIFQI/LXtxMwx0uPJbJF7YbG8Jc74=",
  "./manifest.webmanifest": "sha256-7uFjGVWvj84mdWvboTh1syzXzFixkZ/8xo4gBEADeGw=",
  "./css/tokens.css": "sha256-nsxsN5tDkzabi76/K+k5NiseF8RqQVttgWG+qF+y1l8=",
  "./css/base.css": "sha256-rCWzbpXM+3PZfIAAZySeXQgb1D8PmA2CBetUkQTs3UM=",
  "./css/library.css": "sha256-RTrvNLiWhgNOD1IuhdUTBY4Ht3gzqwbaxj61lsK/Cb0=",
- "./css/reader.css": "sha256-dFEg57qeqMWIMSqOxpGQ3Tbcpq4ghDGw+NIkh0tQKlQ=",
+ "./css/reader.css": "sha256-bxmxkoAGbZV+hjfPAOggD88xrV3V+i8iKOaTBiMd/LA=",
  "./css/overlays.css": "sha256-HL2G91GDJJTz6w0DxwagwPDhHcCbkPUIvXKD9wgv1sI=",
  "./js/bounded-engine.js": "sha256-nVVTCj3zXEAGwckds20KCabYp+4kXHG3/vA1Vypibc8=",
  "./js/core.js": "sha256-RTN3bEd7YfMDmXfbtLU80/qNweukHnRZ8cC2AWReI6A=",
- "./js/settings.js": "sha256-1qPKhEmaQIegoCLjQp5OzU9V5eZ4ZaUkA7fdhwrzBbk=",
+ "./js/settings.js": "sha256-qKNaxm4OvXzO0SOMR/mZpW7dwlAEgKKZxSUWwpCOiJI=",
  "./js/navigation.js": "sha256-5+W++JeRo2ejzDWLPgEk5GDws1jucJML5BncNX44Lio=",
  "./js/pagination.js": "sha256-qsU8FRbLl16O4F4ZF9waRohi7DzU58z8K8g2xx9tNXI=",
  "./js/toc-bookmarks.js": "sha256-AQyY0Icw42iEtV1/AlqeueC39WvByI/uQ8MxrA+R3Qs=",
- "./js/epub.js": "sha256-rEML1eTYgiuUpy/bchnc3wP+BC6rGrtKYdTY9nFmh5A=",
- "./js/typography.js": "sha256-jmH0YZwfNwti0FKcpfOXIfDqawenEBIpMuBXZuB/sRo=",
- "./js/reader.js": "sha256-RicjqfloNaZSy53NnDDZA7oGAgM8H8kYYr/5l5mQUBI=",
+ "./js/epub.js": "sha256-oODxGfiW5DAemrmCbgSHi4ILtVNJ2xQ0rQNYQTUuUHs=",
+ "./js/typography.js": "sha256-9SKDPNiLOjD6GbK2Zs66yIHkh6mNFF8+dfwcZakOw/Y=",
+ "./js/reader.js": "sha256-Zaq/s3ujP5jSQKZW2IX5GMiXEbGbm1v2jNzOMpFo7VY=",
  "./js/tts.js": "sha256-GWNApQzCfjlBG2L/CXS9x9cAqG/7Ns7hz7MOR3L5ZOA=",
  "./js/backup.js": "sha256-/5VvRYb501ZHMAg+q0f4PTetPegk5+dwsuAn3quHcxo=",
- "./js/lookup.js": "sha256-a0bv8zb7wfsvpcx0Nb71qjn9xa3DlWPpUkZZyLfB7Mc=",
+ "./js/lookup.js": "sha256-EJl09+Emg/g8qWfma/3sUgSQ5h/76hdRpzVrmWxyz5s=",
  "./js/search.js": "sha256-3kAmRp61t6lPNHQAMKb/z/hoWQ1JFAmTm0JJigLvW9A=",
  "./js/search-worker.js": "sha256-BPHIqsOtNb9gYlKniTaSLTw5SRzNpHbiHTqrI2Vy8SI=",
  "./js/bounded-trial.js": "sha256-7WWD/ErbLSGmkpl+StkEaHBT48H7Pt5gAID7fgssejg=",

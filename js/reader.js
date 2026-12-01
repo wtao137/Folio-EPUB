@@ -190,7 +190,7 @@ async function renderChapter(index,fraction=0,opts={}){
    token=++state.renderToken;request.token=token;
    if(stagedMount){stagedMount.token=token;folioChapterMountJob=stagedMount;}
   }
-  if(!commitChapterStage(frame))return;
+  if(!commitChapterStage(frame,!!entry.folioDetached))return;
   committed=true;
   if(folioChapterRequest===request)folioRetireChapterRequest();
   cancelFolioAnchorJob();
@@ -222,15 +222,18 @@ async function renderChapter(index,fraction=0,opts={}){
  doc.addEventListener('click',handleWordClick);
  doc.addEventListener('click',handleIllustrationClick);
  doc.addEventListener('click',handleTablePreviewClick);
- doc.addEventListener('selectionchange',scheduleFolioSelectionBar);
- doc.addEventListener('pointerup',scheduleFolioSelectionBar,{passive:true});
- doc.addEventListener('keyup',scheduleFolioSelectionBar,{passive:true});
+ doc.addEventListener('selectionchange',folioHandleSelectionChange);
+ doc.addEventListener('pointerup',folioHandleSelectionPointerEnd,{passive:true});
+ doc.addEventListener('pointercancel',folioHandleSelectionPointerEnd,{passive:true});
+ doc.addEventListener('keyup',folioHandleSelectionKeyUp,{passive:true});
  doc.addEventListener('wheel',handleReaderWheel,{passive:false});
  // A pointer can reach a code listing far beyond the first twelve before the
  // idle focusability scan does. Make that one scrollport keyboard-accessible
  // immediately, without synchronously measuring every other listing.
  doc.addEventListener('pointerdown',event=>{
+  folioSelPointerDown=true;
   folioHideSelectionBar();
+  if(typeof folioPrefetchWordFromPointerDown==='function')folioPrefetchWordFromPointerDown(event);
   const pre=event.target?.closest?.('pre');
   if(!pre||pre.hasAttribute('tabindex'))return;
   const g=folioCodeScrollGeometry(pre);
@@ -353,7 +356,12 @@ function returnFromNote(){
  // A pending note load must not commit after Back to text. Restage through
  // the ordinary render path so the replacement owns a fresh render token.
  if(pending||wasDetached||prior.chapter!==state.chapter){
-  stopSpeech();void renderChapter(prior.chapter,prior.fraction,{noteOriginIndex:prior.refIndex,location:prior.location});
+  stopSpeech();
+  if(!pending&&wasDetached&&typeof folioResumeSuspendedReader==='function'&&folioResumeSuspendedReader(prior.chapter)){
+   folioRestoreNoteOrigin(prior);
+   return;
+  }
+  void renderChapter(prior.chapter,prior.fraction,{noteOriginIndex:prior.refIndex,location:prior.location});
   return;
  }
  if(revealed){invalidateFolioPageLayout(doc);paginateChapter(prior.fraction,state.renderToken);}
@@ -439,10 +447,14 @@ function navigateToPath(path,hash=''){
    return;
   }
  if(state.noteReturn&&!state.spine[i]?.folioDetached){
+  const wasDetached=Boolean(state.spine[state.chapter]?.folioDetached);
   const oldNote=state.noteReturn.inlineNode;
   if(oldNote?.isConnected){oldNote.style.removeProperty('display');oldNote.removeAttribute('data-folio-revealed-note')}
   state.noteReturn=null;state.spine=state.spine.filter(item=>!item.folioDetached);
   $('noteBack').hidden=true;
+  if(wasDetached&&!folioChapterRequestPending()&&typeof folioResumeSuspendedReader==='function'&&folioResumeSuspendedReader(i,hash)){
+   closeDrawer();return;
+  }
   if(oldNote?.isConnected&&i===state.chapter){invalidateFolioPageLayout(oldNote.ownerDocument);paginateChapter(pageFraction(),state.renderToken)}
  }
  // A same-chapter jump must supersede an earlier asynchronous transition.
@@ -912,19 +924,41 @@ function changePage(step){if(!state.book)return;folioHideSelectionBar();if(folio
 // Floating selection bar: lets readers start Read Aloud from any selected
 // passage, look up a selected English word, or copy text without interfering
 // with single-click lookup or native links.
-let folioSelTimer=0,folioSelContext=null;
+let folioSelTimer=0,folioSelContext=null,folioSelPointerDown=false;
 function folioHideSelectionBar(){
  clearTimeout(folioSelTimer);folioSelTimer=0;folioSelContext=null;
  const bar=$('folioSelectionBar');if(!bar)return;
  bar.classList.remove('is-open');bar.hidden=true;bar.style.removeProperty('visibility');bar.style.removeProperty('left');bar.style.removeProperty('top');
 }
-function scheduleFolioSelectionBar(){
+function scheduleFolioSelectionBar(delay=160){
  clearTimeout(folioSelTimer);
- folioSelTimer=setTimeout(()=>{folioSelTimer=0;folioUpdateSelectionBar()},90);
+ folioSelTimer=setTimeout(()=>{folioSelTimer=0;if(!folioSelPointerDown)folioUpdateSelectionBar();},delay);
+}
+function folioHandleSelectionPointerEnd(){
+ if(!folioSelPointerDown)return;
+ folioSelPointerDown=false;
+ scheduleFolioSelectionBar(24);
+}
+function folioHandleSelectionKeyUp(event){
+ if(folioSelPointerDown)return;
+ if(event?.key==='Escape'){folioHideSelectionBar();return;}
+ scheduleFolioSelectionBar(180);
+}
+function folioHandleSelectionChange(){
+ // Never pop up or flash the bar while the user is actively dragging a selection.
+ if(folioSelPointerDown)return;
+ const doc=$('readerFrame')?.contentDocument;
+ const sel=doc?.getSelection?.();
+ if(!sel||sel.isCollapsed||!sel.rangeCount||!sel.toString().trim()){
+  folioHideSelectionBar();
+  return;
+ }
+ // Keyboard or touch-handle adjustments settle cleanly without flashing.
+ scheduleFolioSelectionBar(180);
 }
 function folioUpdateSelectionBar(){
  const bar=$('folioSelectionBar');if(!bar)return;
- if(!state.book||state.drawer||folioVirtualTrial||$('readerView').hidden||!$('folioWordCard').hidden){folioHideSelectionBar();return;}
+ if(folioSelPointerDown||!state.book||state.drawer||folioVirtualTrial||$('readerView').hidden||!$('folioWordCard').hidden){folioHideSelectionBar();return;}
  const frame=$('readerFrame'),doc=frame?.contentDocument;
  const sel=doc?.getSelection?.();
  const text=sel&&!sel.isCollapsed&&sel.rangeCount?sel.toString().replace(/\s+/g,' ').trim():'';
@@ -942,7 +976,8 @@ function folioUpdateSelectionBar(){
  folioSelContext={text,singleWord,rect,block,node:container.nodeType===3?container:null,offset:container.nodeType===3?range.startOffset:0};
  $('folioSelRead').hidden=!block;
  $('folioSelDefine').hidden=!singleWord;
- bar.classList.remove('is-open');bar.style.visibility='hidden';bar.hidden=false;bar.style.left='0px';bar.style.top='0px';
+ const wasHidden=bar.hidden;
+ if(wasHidden){bar.classList.remove('is-open');bar.style.visibility='hidden';bar.hidden=false;bar.style.left='0px';bar.style.top='0px';}
  const view=folioWordViewport(),edge=10,gap=10;
  const bw=bar.offsetWidth,bh=bar.offsetHeight;
  const anchorCenter=fRect.left+rect.left+rect.width/2;
@@ -950,7 +985,10 @@ function folioUpdateSelectionBar(){
  const x=clamp(anchorCenter-bw/2,view.left+edge,Math.max(view.left+edge,view.right-bw-edge));
  const above=anchorTop-gap-bh;
  const y=above>=view.top+edge?above:clamp(anchorBottom+gap,view.top+edge,Math.max(view.top+edge,view.bottom-bh-edge));
- bar.style.left=x+'px';bar.style.top=y+'px';bar.style.visibility='';bar.classList.add('is-open');
+ const prevX=Number.parseFloat(bar.style.left),prevY=Number.parseFloat(bar.style.top);
+ if(wasHidden||!Number.isFinite(prevX)||Math.abs(x-prevX)>0.5)bar.style.left=x+'px';
+ if(wasHidden||!Number.isFinite(prevY)||Math.abs(y-prevY)>0.5)bar.style.top=y+'px';
+ if(wasHidden){bar.style.visibility='';bar.classList.add('is-open');}
 }
 $('folioSelRead')?.addEventListener('click',()=>{
  const ctx=folioSelContext;if(!ctx?.block)return;
@@ -976,5 +1014,7 @@ $('folioSelCopy')?.addEventListener('click',async()=>{
 document.addEventListener('pointerdown',event=>{
  if(!$('folioSelectionBar')?.hidden&&!$('folioSelectionBar').contains(event.target)&&!$('readerFrame').contains(event.target))folioHideSelectionBar();
 });
-window.addEventListener('resize',folioHideSelectionBar,{passive:true});
+window.addEventListener('pointerup',folioHandleSelectionPointerEnd,{passive:true});
+window.addEventListener('pointercancel',folioHandleSelectionPointerEnd,{passive:true});
+window.addEventListener('resize',()=>{folioHideSelectionBar();folioDiscardSuspendedReader?.();},{passive:true});
 function updateStorageStats(){const sizes=state.library.reduce((n,r)=>n+(r.size||0),0),value=sizes>1024*1024?(sizes/1048576).toFixed(1)+' MB':(sizes/1024).toFixed(0)+' KB';$('storageStats').textContent=`${state.library.length} ${state.library.length===1?'book':'books'} · ${value} of EPUB files`}
