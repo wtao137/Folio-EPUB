@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Folio, a fast offline-capable EPUB reader with Knuth–Plass typesetting and natural read aloud.">
-<meta name="folio-version" content="v97.1-folio-steady">
+<meta name="folio-version" content="v97.2-folio-calm">
 <title>Folio · EPUB Reader</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#f6f4ee">
@@ -263,15 +263,18 @@
       <button class="ibtn" id="ttsPrev" title="Previous passage" aria-label="Previous spoken passage" disabled><svg class="icon sm"><use href="#i-chevron-left"/></svg></button>
       <button class="ibtn" id="ttsNext" title="Next passage" aria-label="Next spoken passage" disabled><svg class="icon sm"><use href="#i-chevron-right"/></svg></button>
       <button type="button" class="ibtn folio-return-to-speech" id="ttsFollow" title="Return to spoken passage" aria-label="Return to narration position" hidden>Follow</button>
-      <button class="ibtn" id="ttsStop" title="Stop" aria-label="Stop narration"><svg class="icon"><use href="#i-stop"/></svg></button>
-      <button class="ibtn" id="ttsClose" title="Close" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+      <button class="ibtn" id="ttsStop" title="Stop" aria-label="Stop narration"><svg class="icon sm"><use href="#i-stop"/></svg></button>
      </div>
-     <div class="tts-preferences" role="group" aria-label="Narration voice and speed">
+     <div class="tts-preferences" id="ttsPrefsPanel" role="group" aria-label="Narration voice and speed">
       <div class="ratebox">
        <button type="button" id="rateValue" class="rate-pill" title="Cycle playback speed" aria-label="Cycle playback speed">1×</button>
        <input id="quickRate" aria-label="Speech rate" type="range" min="0.6" max="2.0" step="0.05" value="1">
       </div>
       <span class="folio-select-wrap folio-quick-select-wrap"><select class="voice-quick" id="quickVoice" aria-label="Reading voice"><button><selectedcontent></selectedcontent></button><option value="auto">Auto voice</option></select></span>
+     </div>
+     <div class="tts-tail">
+      <button type="button" class="ibtn tts-prefs-toggle" id="ttsPrefsToggle" title="Voice and speed" aria-label="Voice and speed" aria-expanded="false" aria-controls="ttsPrefsPanel"><svg class="icon sm"><use href="#i-volume"/></svg></button>
+      <button class="ibtn" id="ttsClose" title="Close" aria-label="Close"><svg class="icon sm"><use href="#i-x"/></svg></button>
      </div>
     </div>
 

@@ -134,6 +134,8 @@ function bindEvents(){
  });
  $('pageJumpInput').addEventListener('blur',()=>closePageJump(false));
  $('prevPage').addEventListener('click',()=>changePage(-1));$('nextPage').addEventListener('click',()=>changePage(1));$('edgePrev').addEventListener('click',()=>changePage(-1));$('edgeNext').addEventListener('click',()=>changePage(1));$('readingShell').addEventListener('wheel',handleReaderWheel,{passive:false});$('topTTS').addEventListener('click',()=>{if($('ttsDock').hidden)startSpeech();else closeDock()});$('openDock').addEventListener('click',()=>{closeDrawer();showDock()});$('ttsPlay').addEventListener('click',toggleSpeech);$('ttsPrev').addEventListener('click',()=>folioSkipSpeechPassage(-1));$('ttsNext').addEventListener('click',()=>folioSkipSpeechPassage(1));$('ttsFollow').addEventListener('click',folioResumeNarrationFollow);$('ttsStop').addEventListener('click',folioStopNarrationIntent);$('ttsClose').addEventListener('click',closeDock);
+ $('ttsPrefsToggle')?.addEventListener('click',()=>folioSetTTSPrefsOpen(!$('ttsDock').classList.contains('tts-prefs-open')));
+ document.addEventListener('pointerdown',event=>{if($('ttsDock').classList.contains('tts-prefs-open')&&!$('ttsPrefsPanel')?.contains(event.target)&&!$('ttsPrefsToggle')?.contains(event.target))folioSetTTSPrefsOpen(false)});
  $('removeBook').addEventListener('click',removeCurrentBook);$('clearAll').addEventListener('click',clearAllData);$('clearReading').addEventListener('click',clearReadingData);
  $('exportReadingData').addEventListener('click',exportFolioReadingData);
  $('restoreReadingData').addEventListener('click',()=>{$('folioRestoreInput').value='';$('folioRestoreInput').click()});
@@ -151,6 +153,7 @@ function bindEvents(){
  document.addEventListener('keydown',event=>{
  if(event.defaultPrevented||folioFilterComposing(event)||$('folioCollectionDialog').open)return;
  if(event.key==='Escape'){
+  if($('ttsDock').classList.contains('tts-prefs-open')){event.preventDefault();folioSetTTSPrefsOpen(false);$('ttsPrefsToggle')?.focus({preventScroll:true});return}
   if(!$('folioProgressNavigator').hidden){event.preventDefault();folioCloseProgressNavigator(true);return}
   stopFolioHeldNavigation();cancelFolioWheelQueue();
   if(state.drawer){event.preventDefault();closeDrawer();return}

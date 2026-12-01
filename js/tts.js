@@ -1002,36 +1002,44 @@ function startSpeech(origin=null){
  stopSpeech();
  const wasHidden=$('ttsDock').hidden,chapterToken=state.renderToken,token=state.tts.token;
  const doc=$('readerFrame').contentDocument,fraction=pageFraction();
+ const prevHeight=$('readingShell')?.clientHeight||0;
  state.tts.mode='playing';state.tts.chapterTransitioning=true;
  showDock();updateTTSUI('Preparing narration…');
- // The dock changes the available height. Complete its pagination before
- // building speech ranges, since quality composition can replace text nodes.
+ const heightChanged=($('readingShell')?.clientHeight||0)!==prevHeight;
+ // Only re-paginate if showing the bar actually changed the reading viewport height.
  // Guard both identities; Stop, a second Play, or navigation may intervene.
  const prepare=()=>{
   if(token!==state.tts.token)return;
   if(chapterToken!==state.renderToken||doc!==$('readerFrame').contentDocument){stopSpeech();return;}
   try{
-   if(wasHidden)paginateChapter(fraction,chapterToken);
+   if(heightChanged)paginateChapter(fraction,chapterToken);
    folioDrainIncrementalPageJob();
    state.tts.segments=currentSpeechSegments();
    if(!state.tts.segments.length){
-    stopSpeech();if(wasHidden){$('ttsDock').hidden=true;setReadMode(false);schedulePagination(fraction,chapterToken);}
+    stopSpeech();if(wasHidden){folioSetTTSPrefsOpen(false);$('ttsDock').hidden=true;setReadMode(false);if(heightChanged)schedulePagination(fraction,chapterToken);}
     notify('No readable text found in this chapter');return;
    }
    const clickedIndex=origin?state.tts.segments.findIndex(item=>item.el===origin):-1;
    const startIndex=clickedIndex>=0?clickedIndex:chooseVisibleSpeechIndex(state.tts.segments);
    state.tts.index=startIndex;state.tts.chapterTransitioning=false;
    if(clickedIndex>=0)selectSpeechOrigin(origin);
-   if(wasHidden)goToSpeechSegment(state.tts.segments[startIndex]);
+   if(heightChanged)goToSpeechSegment(state.tts.segments[startIndex]);
    if(state.tts.mode==='playing')speakNext(token);
    else{state.tts.needsRestart=true;updateTTSUI();}
   }catch(e){if(token===state.tts.token){stopSpeech();console.error(e);notify('Could not prepare narration');}}
  };
- if(wasHidden)requestAnimationFrame(prepare);else prepare();
+ if(heightChanged)requestAnimationFrame(prepare);else prepare();
 }
 
+function folioSetTTSPrefsOpen(open){
+ const dock=$('ttsDock'),btn=$('ttsPrefsToggle');
+ const next=Boolean(open&&dock&&!dock.hidden);
+ dock?.classList.toggle('tts-prefs-open',next);
+ btn?.setAttribute('aria-expanded',String(next));
+ btn?.classList.toggle('on',next);
+}
 function toggleSpeech(){if(state.tts.mode==='playing')pauseSpeech();else if(state.tts.mode==='paused')resumeSpeech();else startSpeech()}
-function showDock(){flushFolioAnchor();$('ttsDock').hidden=false;setReadMode(true);updateTTSUI()}
+function showDock(){flushFolioAnchor();folioSetTTSPrefsOpen(false);$('ttsDock').hidden=false;setReadMode(true);updateTTSUI()}
 // Explicit Stop/Close cancels only a chapter request owned by this narration.
 // Restage the visible location so media and font callbacks remain valid.
 function folioCancelNarrationChapter(){
@@ -1043,7 +1051,7 @@ function folioCancelNarrationChapter(){
  return true;
 }
 function folioStopNarrationIntent(){if(!folioCancelNarrationChapter())stopSpeech()}
-function closeDock(){if(folioVirtualTrial){stopSpeech();folioTrialSpeechPanel(false);return;}flushFolioAnchor();$('ttsDock').hidden=true;setReadMode(false);if(!folioCancelNarrationChapter()){stopSpeech();schedulePagination(pageFraction(),state.renderToken)}}
+function closeDock(){if(folioVirtualTrial){stopSpeech();folioSetTTSPrefsOpen(false);folioTrialSpeechPanel(false);return;}flushFolioAnchor();const prevHeight=$('readingShell')?.clientHeight||0;folioSetTTSPrefsOpen(false);$('ttsDock').hidden=true;setReadMode(false);if(!folioCancelNarrationChapter()){stopSpeech();if(($('readingShell')?.clientHeight||0)!==prevHeight)schedulePagination(pageFraction(),state.renderToken)}}
 const pendingBookRemovals=new Set();
 async function removeBookById(id){if(folioHotZip?.id===id)folioForgetHotZip();
  const rec=getBookRecord(id);
