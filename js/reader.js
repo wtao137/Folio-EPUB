@@ -41,7 +41,8 @@ async function renderChapter(index,fraction=0,opts={}){
  if(!opts.keepSpeech)stopSpeech();else selectSpeechOrigin(null);
  const entry=state.spine[index];
  try{
-  const prepared=await renderContent(entry.path,token,true);
+  const sliceHash=entry.folioDetached?(opts.hash||entry.folioSliceHash||''):'';
+  const prepared=await renderContent(entry.path,token,true,null,sliceHash);
   if(!requestCurrent()||!handoffValid())return;
   if(!prepared)throw new Error('Chapter content is unavailable');
   const trialResume=folioTrialResume(prepared,fraction,opts,index);
@@ -154,7 +155,8 @@ async function renderChapter(index,fraction=0,opts={}){
     // first actual layout, which otherwise rejects the trial just as the
     // embedded font starts loading. Never force a full-chapter layout here.
     if(deferTrialQuality&&BUNDLED_EN_FONT_RULES[state.settings.enFont])void stagedDoc.body.scrollWidth;
-    await folioWaitForStagedFonts(stagedDoc,token);
+    if(entry.folioDetached)void loadRemoteReaderFonts(stagedDoc,token);
+    else await folioWaitForStagedFonts(stagedDoc,token);
    }
    if(!requestCurrent()||pendingChapterStage?.frame!==frame||!handoffValid())return;
   // Synchronize appearance if the user switched tone/typography during load.
@@ -275,8 +277,9 @@ async function renderChapter(index,fraction=0,opts={}){
  doc.addEventListener('keyup',handleFolioNavigationKeyup);
  folioObserveChapterMedia(doc,token);
  // The temporary preview is never authoritative in the quality trial.
+ // Detached glossary/footnote views skip Knuth-Plass for instant jump latency.
  const deferNativeQuality=deferTrialQuality&&folioChapterMountJob?.doc===doc&&state.settings.qualityWrap;
- paginateChapter(layoutFraction,token,false,deferNativeQuality);
+ paginateChapter(layoutFraction,token,false,deferNativeQuality||!!entry.folioDetached);
  if(folioChapterMountJob?.doc===doc)folioEnsureChapterPreviewCoverage(doc,token);
  const virtualStarted=folioChapterMountJob?.doc===doc&&folioTryVirtual(doc,prepared,token,boundedResume,deferNativeQuality);
  if(!virtualStarted){
@@ -299,7 +302,7 @@ async function renderChapter(index,fraction=0,opts={}){
    if(match)folioPaintRenderedSearchHighlights(doc,match);
   });
  }
- if(opts.hash){const target=doc.getElementById(opts.hash)||doc.getElementsByName(opts.hash)[0];if(target)goToElement(target)}
+ if(opts.hash){const target=doc.getElementById(opts.hash)||doc.getElementsByName(opts.hash)[0];if(target){goToElement(target);folioFlashJumpTarget?.(target);}}
  renderTOC();setButtonState();saveProgress();if(!state.noteReturn)scheduleNeighborPreparation(index);folioEnsureAssetSweep();
  }catch(e){if(sessionCurrent()&&(committed||requestCurrent())){console.error(e);notify(`Chapter could not be displayed: ${e.message}`)}}
  finally{
@@ -364,6 +367,7 @@ function navigateToNoteLocation(path,hash='',origin=null){
  // real note at its source location on click, and repaginate before jumping.
  if(path===state.spine[state.chapter]?.path&&hash){
   const doc=$('readerFrame').contentDocument;
+  if(folioChapterMountJob?.doc===doc&&!doc.getElementById(hash))folioCompleteChapterMount(true,true);
   const node=doc?.getElementById(hash)||doc?.getElementsByName(hash)?.[0];
   const hiddenNote=node?.closest('[data-folio-popup-note="true"]');
   if(hiddenNote){
@@ -385,7 +389,9 @@ function navigateToNoteLocation(path,hash='',origin=null){
    $('noteBack').hidden=false;
    invalidateFolioPageLayout(doc);
    paginateChapter(pageFraction(),state.renderToken);
-   requestAnimationFrame(()=>{if(node.isConnected&&(state.noteReturn?.inlineNode===hiddenNote||state.noteReturn?.nestedInlineNode===hiddenNote))goToElement(node)});
+   if(node.isConnected&&(state.noteReturn?.inlineNode===hiddenNote||state.noteReturn?.nestedInlineNode===hiddenNote)){
+    goToElement(node);folioFlashJumpTarget?.(node);
+   }
    return;
   }
  }
@@ -394,15 +400,24 @@ function navigateToNoteLocation(path,hash='',origin=null){
  if(i>=0){
   if(i===state.chapter){
    const doc=$('readerFrame').contentDocument;
-   const node=doc?.getElementById(hash)||doc?.getElementsByName(hash)?.[0];
-   if(node)goToElement(node);
-  }else{stopSpeech();void renderChapter(i,0,{hash});closeDrawer()}
+   if(folioChapterMountJob?.doc===doc&&hash&&!doc.getElementById(hash))folioCompleteChapterMount(true,true);
+   const node=hash?(doc?.getElementById(hash)||doc?.getElementsByName(hash)?.[0]):null;
+   if(node){goToElement(node);folioFlashJumpTarget?.(node);return;}
+   if(state.spine[i]?.folioDetached&&hash){
+    state.spine[i].folioSliceHash=hash;
+    stopSpeech();void renderChapter(i,0,{hash});closeDrawer();
+   }
+  }else{
+   if(state.spine[i]?.folioDetached&&hash)state.spine[i].folioSliceHash=hash;
+   stopSpeech();void renderChapter(i,0,{hash});closeDrawer();
+  }
   return;
  }
- // Non-linear endnotes are displayed in a temporary section, without
+ // Non-linear endnotes/glossaries are displayed in a temporary section, without
  // changing either the original spine progress or stored book position.
  state.spine=state.spine.filter(item=>!item.folioDetached);
- state.spine.push({path,label:'Footnotes',weight:0,folioDetached:true});
+ const label=/gloss/i.test(path)?'Glossary':'Footnotes';
+ state.spine.push({path,label,weight:0,folioDetached:true,folioSliceHash:hash});
  $('noteBack').hidden=false;
  stopSpeech();void renderChapter(state.spine.length-1,0,{hash});closeDrawer();
 }
@@ -901,7 +916,7 @@ let folioSelTimer=0,folioSelContext=null;
 function folioHideSelectionBar(){
  clearTimeout(folioSelTimer);folioSelTimer=0;folioSelContext=null;
  const bar=$('folioSelectionBar');if(!bar)return;
- bar.hidden=true;bar.style.removeProperty('visibility');bar.style.removeProperty('left');bar.style.removeProperty('top');
+ bar.classList.remove('is-open');bar.hidden=true;bar.style.removeProperty('visibility');bar.style.removeProperty('left');bar.style.removeProperty('top');
 }
 function scheduleFolioSelectionBar(){
  clearTimeout(folioSelTimer);
@@ -927,7 +942,7 @@ function folioUpdateSelectionBar(){
  folioSelContext={text,singleWord,rect,block,node:container.nodeType===3?container:null,offset:container.nodeType===3?range.startOffset:0};
  $('folioSelRead').hidden=!block;
  $('folioSelDefine').hidden=!singleWord;
- bar.style.visibility='hidden';bar.hidden=false;bar.style.left='0px';bar.style.top='0px';
+ bar.classList.remove('is-open');bar.style.visibility='hidden';bar.hidden=false;bar.style.left='0px';bar.style.top='0px';
  const view=folioWordViewport(),edge=10,gap=10;
  const bw=bar.offsetWidth,bh=bar.offsetHeight;
  const anchorCenter=fRect.left+rect.left+rect.width/2;
@@ -935,7 +950,7 @@ function folioUpdateSelectionBar(){
  const x=clamp(anchorCenter-bw/2,view.left+edge,Math.max(view.left+edge,view.right-bw-edge));
  const above=anchorTop-gap-bh;
  const y=above>=view.top+edge?above:clamp(anchorBottom+gap,view.top+edge,Math.max(view.top+edge,view.bottom-bh-edge));
- bar.style.left=x+'px';bar.style.top=y+'px';bar.style.visibility='';
+ bar.style.left=x+'px';bar.style.top=y+'px';bar.style.visibility='';bar.classList.add('is-open');
 }
 $('folioSelRead')?.addEventListener('click',()=>{
  const ctx=folioSelContext;if(!ctx?.block)return;

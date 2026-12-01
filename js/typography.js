@@ -398,6 +398,12 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
  body :is(p,li,dd,blockquote):has(ruby rt){line-height:max(${s.lineHeight},2.05)!important;}
  body ruby{ruby-position:over;ruby-align:center;vertical-align:baseline!important;}
  body ruby rt{color:${secondary}!important;line-height:1.15!important;user-select:none;-webkit-user-select:none;}
+ body .folio-jump-target{
+   background:color-mix(in srgb,${link} 16%,transparent)!important;
+   border-radius:6px;
+   box-shadow:0 0 0 3px color-mix(in srgb,${link} 16%,transparent);
+   transition:background-color .9s ease,box-shadow .9s ease;
+ }
 
   /* Folio semantic typography: visual defaults, not publisher overrides.
      The :where() selectors deliberately have low specificity. EPUB rules
@@ -687,10 +693,11 @@ function updateReaderTheme(immediate=false){if(!state.book)return;const doc=$('r
  }invalidateFolioPageLayout(doc);const oldFrac=pageFraction(),token=state.renderToken;const styles=readerStyleParts(),fontStyle=doc.getElementById('folioFontStyle'),style=doc.getElementById('folioReaderStyle');const fonts=compactReaderFontRules(styles.fonts);if(fontStyle&&fontStyle.textContent!==fonts)fontStyle.textContent=fonts;if(style&&style.textContent!==styles.layout)style.textContent=styles.layout;folioSetColumnPlan(doc,$('readerFrame').clientWidth);repairReaderBlockContrast(doc);void loadRemoteReaderFonts(doc,token);schedulePagination(oldFrac,token,immediate?0:65);if(doc.fonts?.status==='loading')doc.fonts.ready.then(()=>{if(token===state.renderToken&&doc===$('readerFrame').contentDocument){invalidateFolioPageLayout(doc);schedulePagination(pageFraction(),token)}}).catch(()=>{})}
 // EPUB 2/3 notes: standard noteref, ARIA doc-noteref and common superscript links.
 const notePreview={request:0,timer:0,closeTimer:0,closeToken:0,link:null,pending:null};
-function isSemanticNote(el){return /(?:^|\s)(?:footnote|endnote)(?:\s|$)/i.test(folioEpubType(el))||/^(?:doc-footnote|doc-endnote)$/i.test(el?.getAttribute?.('role')||'')}
+function isSemanticNote(el){return /(?:^|\s)(?:footnote|endnote|glossdef)(?:\s|$)/i.test(folioEpubType(el))||/^(?:doc-footnote|doc-endnote|doc-glossdef)$/i.test(el?.getAttribute?.('role')||'')}
 function isNoteReference(a){
  if(!a||!a.hasAttribute('data-book-href'))return false;
  const role=a.getAttribute('role')||'',typ=folioEpubType(a),klass=String(a.className||'');
+ if(/\b(?:ww-back|backlink|back-ref|doc-backlink)\b/i.test(klass+' '+role+' '+typ)||/^[↩↵←↑⤴⤶⮐]+[\uFE0E\uFE0F]*$/.test(a.textContent.trim()))return false;
  if(/(?:^|\s)(?:noteref|glossref)(?:\s|$)/i.test(typ)||/\b(?:doc-noteref|doc-glossref)\b/i.test(role)||/\b(?:footnote|noteref|note-ref|endnote-ref|ww-ref|glossref)\b|(?:^|\s)footnote[_-]link(?:\s|$)/i.test(klass))return true;
  const href=a.getAttribute('data-book-href')||'';if(!href.includes('#'))return false;
  const hash=href.split('#').slice(1).join('#');
@@ -749,10 +756,12 @@ function folioNoteUsesCJKSpacing(char){
  return /[\p{Script=Han}\u3000-\u303f\uff00-\uffef]/u.test(char);
 }
 function initNoteReferences(doc,path){
+ const externalNotePaths=new Set();
  for(const a of doc.querySelectorAll('a[data-book-href]')){
   if(!isNoteReference(a))continue;
   const target=splitRef(path,a.getAttribute('data-book-href'));
   if(target.external||!target.hash||!zipFile(state.zip,target.path))continue;
+  if(target.path!==path&&externalNotePaths.size<3)externalNotePaths.add(target.path);
   const wordRef=isInlineWordReference(a);
   a.setAttribute('data-folio-note-ref',wordRef?'word':'note');a.removeAttribute('aria-haspopup');
   if(wordRef){
@@ -778,6 +787,7 @@ function initNoteReferences(doc,path){
   a.classList.toggle('folio-note-latin',!cjk);
   a.removeAttribute('title'); // Avoid a second delayed native tooltip beside the quick preview.
  }
+ if(externalNotePaths.size)folioPrewarmExternalNoteSources(externalNotePaths);
 }
 function cancelPendingNotePreview(){
  clearTimeout(notePreview.timer);notePreview.timer=0;notePreview.request++;notePreview.pending=null;
@@ -799,16 +809,178 @@ function hideNotePopup(){
  folioClearNotePopupContent();
 }
 function folioClearNotePopupContent(){
- const p=$('folioNotePopup');p.hidden=true;
+ const p=$('folioNotePopup');p.classList.remove('is-open');p.hidden=true;
  p.style.removeProperty('visibility');p.style.removeProperty('left');p.style.removeProperty('top');p.style.removeProperty('max-width');p.style.removeProperty('--folio-note-visible-height');
  const text=$('folioNoteText');if(text.hasChildNodes())text.replaceChildren();
 }
 const FOLIO_NOTE_CACHE_MAX_BYTES=(FOLIO_LOW_MEMORY?1:4)*1024*1024;
 const FOLIO_NOTE_CACHE_MAX_ITEM=FOLIO_NOTE_CACHE_MAX_BYTES/2;
+const FOLIO_NOTE_SOURCE_MAX_CHARS=(FOLIO_LOW_MEMORY?3:6)*1024*1024;
 const folioNoteCacheCosts=new WeakMap(),folioNoteDocumentJobs=new WeakMap();
+const folioNoteSourceCache=new Map(),folioNoteSourceJobs=new WeakMap();
+function folioClearNoteSources(){folioNoteSourceCache.clear();}
+function folioRememberNoteSource(path,src){
+ if(typeof src!=='string'||src.length>FOLIO_NOTE_SOURCE_MAX_CHARS)return;
+ folioNoteSourceCache.delete(path);folioNoteSourceCache.set(path,src);
+ let total=0;for(const v of folioNoteSourceCache.values())total+=v.length;
+ while(folioNoteSourceCache.size>6||total>FOLIO_NOTE_SOURCE_MAX_CHARS){
+  const oldest=folioNoteSourceCache.keys().next().value;
+  total-=(folioNoteSourceCache.get(oldest)?.length||0);folioNoteSourceCache.delete(oldest);
+ }
+}
+async function folioLoadNoteSource(path,priority='foreground'){
+ const cached=folioNoteSourceCache.get(path);
+ if(typeof cached==='string'){folioNoteSourceCache.delete(path);folioNoteSourceCache.set(path,cached);return cached;}
+ const sourceZip=state.zip,sourceToken=state.loadToken;
+ if(!sourceZip)return null;
+ const file=zipFile(sourceZip,path);if(!file)return null;
+ let jobs=folioNoteSourceJobs.get(sourceZip);
+ if(!jobs||jobs.token!==sourceToken){jobs={token:sourceToken,pending:new Map()};folioNoteSourceJobs.set(sourceZip,jobs);}
+ if(jobs.pending.has(path))return jobs.pending.get(path);
+ const pending=folioWithZipSlot(sourceZip,()=>file.async('string'),priority,'notesrc:'+path,()=>folioZipSessionCurrent(sourceZip,sourceToken)).then(src=>{
+  if(!folioZipSessionCurrent(sourceZip,sourceToken)||typeof src!=='string')return null;
+  folioRememberNoteSource(path,src);
+  return src;
+ }).finally(()=>{if(jobs.pending.get(path)===pending)jobs.pending.delete(path);});
+ jobs.pending.set(path,pending);return pending;
+}
+function folioPrewarmExternalNoteSources(paths){
+ const sourceZip=state.zip,sourceToken=state.loadToken;
+ if(!sourceZip||!paths?.size)return;
+ const list=[...paths].filter(p=>!folioNoteSourceCache.has(p)&&!state.noteDocCache.has(p));
+ if(!list.length)return;
+ const run=()=>{
+  if(!folioZipSessionCurrent(sourceZip,sourceToken))return;
+  for(const p of list)void folioLoadNoteSource(p,'background').catch(()=>{});
+ };
+ if(typeof requestIdleCallback==='function')requestIdleCallback(run,{timeout:250});
+ else setTimeout(run,60);
+}
+// Fast substring locator for an element's opening tag by id/name in raw XHTML.
+function folioFindIdPos(src,hash){
+ if(!src||!hash)return -1;
+ const needles=['id="'+hash+'"',"id='"+hash+"'",'name="'+hash+'"',"name='"+hash+"'"];
+ for(const needle of needles){
+  let from=0;
+  while(true){
+   const idx=src.indexOf(needle,from);
+   if(idx<0)break;
+   from=idx+needle.length;
+   const prev=idx>0?src.charCodeAt(idx-1):0;
+   if(prev!==32&&prev!==9&&prev!==10&&prev!==13)continue;
+   const open=src.lastIndexOf('<',idx);
+   const prevClose=src.lastIndexOf('>',idx);
+   if(open>=0&&open>prevClose)return open;
+  }
+ }
+ return -1;
+}
+function folioExtractBalancedTag(src,openPos,maxLen=65536){
+ if(openPos<0||src.charCodeAt(openPos)!==60)return null;
+ const headEnd=src.indexOf('>',openPos);
+ if(headEnd<0||headEnd-openPos>4096)return null;
+ const m=src.slice(openPos+1,Math.min(headEnd,openPos+40)).match(/^([a-zA-Z][\w:-]*)/);
+ if(!m)return null;
+ const tag=m[1].toLowerCase();
+ if(src.charCodeAt(headEnd-1)===47)return src.slice(openPos,headEnd+1);
+ const limit=Math.min(src.length,openPos+maxLen);
+ const rx=new RegExp('<(\\/?)'+tag.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?=[\\s/>])','gi');
+ rx.lastIndex=headEnd+1;
+ let depth=1,match;
+ while((match=rx.exec(src))){
+  if(match.index>=limit)return null;
+  const closePos=src.indexOf('>',match.index);
+  if(closePos<0||closePos>=limit)return null;
+  if(match[1]==='/'){
+   depth--;
+   if(depth===0)return src.slice(openPos,closePos+1);
+  }else if(src.charCodeAt(closePos-1)!==47){
+   depth++;
+  }
+  rx.lastIndex=closePos+1;
+ }
+ return null;
+}
+// Extract and sanitize just the single target note element from a multi-MB XHTML
+// glossary without parsing the entire document.
+function folioExtractNoteElementFromSource(src,hash){
+ const pos=folioFindIdPos(src,hash);
+ if(pos<0)return null;
+ const m=src.slice(pos+1,pos+32).match(/^([a-zA-Z][\w:-]*)/);
+ if(!m)return null;
+ const tag=m[1].toLowerCase();
+ let extractPos=pos;
+ if(tag==='a'||tag==='span'){
+  const backStart=Math.max(0,pos-4096);
+  const before=src.slice(backStart,pos);
+  const blockMatches=[...before.matchAll(/<(li|aside|p|dd|div|section|blockquote)(?=[\s>])/gi)];
+  for(let i=blockMatches.length-1;i>=0;i--){
+   const candPos=backStart+blockMatches[i].index;
+   const balanced=folioExtractBalancedTag(src,candPos,65536);
+   if(balanced&&candPos+balanced.length>pos){extractPos=candPos;break;}
+  }
+ }
+ const snippet=folioExtractBalancedTag(src,extractPos,65536);
+ if(!snippet)return null;
+ const mini=new DOMParser().parseFromString('<!doctype html><html><body>'+snippet+'</body></html>','text/html');
+ sanitize(mini);
+ const target=mini.getElementById(hash)||mini.getElementsByName(hash)[0]||mini.body.firstElementChild;
+ return findNoteBody(target);
+}
+// Slice a large non-linear glossary/notes XHTML document down to just the
+// enclosing chapter list (<ol>/<ul>/<dl>/<section>) containing `hash`, keeping
+// the original <head> stylesheet links and outer wrapper class intact.
+function folioExtractGlossarySectionHTML(src,hash){
+ if(!src||!hash||src.length<120000)return null;
+ const pos=folioFindIdPos(src,hash);
+ if(pos<0)return null;
+ const searchBack=Math.max(0,pos-260000);
+ const rx=/<(ol|ul|dl|section)(?=[\s>])/gi;
+ rx.lastIndex=searchBack;
+ const starts=[];
+ let m;
+ while((m=rx.exec(src))&&m.index<=pos)starts.push(m.index);
+ let containerStart=-1,containerHTML='';
+ for(let i=starts.length-1;i>=0;i--){
+  const s=starts[i];
+  const balanced=folioExtractBalancedTag(src,s,260000);
+  if(balanced&&s+balanced.length>pos){
+   containerStart=s;containerHTML=balanced;break;
+  }
+ }
+ if(containerStart<0||!containerHTML)return null;
+ // Include an immediately preceding chapter heading (<h2>/<h3>) if present.
+ const preWinStart=Math.max(0,containerStart-600);
+ const preSlice=src.slice(preWinStart,containerStart);
+ let headingHTML='';
+ const hMatches=[...preSlice.matchAll(/<h[23]\b[^>]*>[\s\S]*?<\/h[23]>/gi)];
+ if(hMatches.length){
+  const lastH=hMatches[hMatches.length-1];
+  if(!/<\/(?:ol|ul|dl|section)>/i.test(preSlice.slice(lastH.index+lastH[0].length)))headingHTML=lastH[0];
+ }
+ // Preserve original <head> (for book.css links) and outer wrapper class if any.
+ const headMatch=src.slice(0,Math.min(src.length,8192)).match(/<head\b[^>]*>[\s\S]*?<\/head>/i);
+ const htmlOpenMatch=src.slice(0,Math.min(src.length,1024)).match(/<html\b[^>]*>/i);
+ const bodySlice=src.slice(0,Math.min(containerStart,4096));
+ const secOpenMatch=bodySlice.match(/<section\b[^>]*>/i);
+ const headHTML=headMatch?headMatch[0]:'<head><meta charset="utf-8"/></head>';
+ const htmlOpen=htmlOpenMatch?htmlOpenMatch[0]:'<html>';
+ const inner=headingHTML+containerHTML;
+ const wrapped=secOpenMatch?`<main>${secOpenMatch[0]}${inner}</section></main>`:`<main>${inner}</main>`;
+ return {html:`<!DOCTYPE html>${htmlOpen}${headHTML}<body>${wrapped}</body></html>`,sliceKey:containerStart};
+}
+const folioJumpFlashTimers=new WeakMap();
+function folioFlashJumpTarget(node){
+ const doc=node?.ownerDocument;if(!doc||!node?.classList)return;
+ const prev=folioJumpFlashTimers.get(doc);
+ if(prev){clearTimeout(prev.timer);prev.node?.classList?.remove('folio-jump-target');}
+ node.classList.add('folio-jump-target');
+ const timer=setTimeout(()=>{node.classList?.remove('folio-jump-target');if(folioJumpFlashTimers.get(doc)?.timer===timer)folioJumpFlashTimers.delete(doc);},1500);
+ folioJumpFlashTimers.set(doc,{node,timer});
+}
 function folioRememberNoteDocument(path,doc,bytes){
  // Source length is a budget proxy, not a measured DOM heap size.
- // Very large note files remain usable but are not retained offscreen.
+ // Very large note files remain usable via folioNoteSourceCache without retaining a huge DOM.
  if(bytes>FOLIO_NOTE_CACHE_MAX_ITEM)return;
  folioNoteCacheCosts.set(doc,bytes);state.noteDocCache.delete(path);state.noteDocCache.set(path,doc);
  let total=0;for(const value of state.noteDocCache.values())total+=folioNoteCacheCosts.get(value)||0;
@@ -827,13 +999,48 @@ async function findNoteDocument(path){
  let jobs=folioNoteDocumentJobs.get(sourceZip);
  if(!jobs||jobs.token!==sourceToken){jobs={token:sourceToken,pending:new Map()};folioNoteDocumentJobs.set(sourceZip,jobs);}
  if(jobs.pending.has(path))return jobs.pending.get(path);
- const pending=folioWithZipSlot(sourceZip,()=>file.async('string'),'foreground','note:'+path,()=>folioZipSessionCurrent(sourceZip,sourceToken)).then(src=>{
+ const pending=folioLoadNoteSource(path,'foreground').then(src=>{
   if(!folioZipSessionCurrent(sourceZip,sourceToken)||typeof src!=='string')return null;
   let doc=new DOMParser().parseFromString(src,'application/xhtml+xml');
   if(doc.querySelector('parsererror'))doc=new DOMParser().parseFromString(src,'text/html');
   sanitize(doc);folioRememberNoteDocument(path,doc,src.length*2);return doc;
  }).finally(()=>{if(jobs.pending.get(path)===pending)jobs.pending.delete(path)});
  jobs.pending.set(path,pending);return pending;
+}
+function folioResolveNoteSync(path,hash){
+ if(!path||!hash)return null;
+ if(path===state.spine[state.chapter]?.path){
+  const doc=$('readerFrame').contentDocument;
+  const target=doc?.getElementById(hash)||doc?.getElementsByName(hash)?.[0];
+  const note=findNoteBody(target);
+  return note?{note,isSameDoc:true}:null;
+ }
+ const cachedDoc=state.noteDocCache.get(path);
+ if(cachedDoc){
+  const target=cachedDoc.getElementById(hash)||cachedDoc.getElementsByName(hash)?.[0];
+  const note=findNoteBody(target);
+  return note?{note,isSameDoc:false}:null;
+ }
+ const raw=folioNoteSourceCache.get(path);
+ if(typeof raw==='string'){
+  const note=folioExtractNoteElementFromSource(raw,hash);
+  return note?{note,isSameDoc:false}:null;
+ }
+ return null;
+}
+async function folioResolveNoteAsync(path,hash){
+ const sync=folioResolveNoteSync(path,hash);
+ if(sync)return sync;
+ const raw=await folioLoadNoteSource(path,'foreground');
+ if(typeof raw==='string'){
+  const fast=folioExtractNoteElementFromSource(raw,hash);
+  if(fast)return {note:fast,isSameDoc:false};
+ }
+ const doc=await findNoteDocument(path);
+ if(!doc)return null;
+ const target=doc.getElementById(hash)||doc.getElementsByName(hash)?.[0];
+ const note=findNoteBody(target);
+ return note?{note,isSameDoc:doc===$('readerFrame').contentDocument}:null;
 }
 function findNoteBody(target){
  if(!target)return null;
@@ -974,19 +1181,33 @@ async function folioLoadNoteMedia(context,anchor,book){
   }catch{fail();}
  };})(),()=>context.jobs.some(current),2);
 }
-async function folioResolveWordLinkNote(a){
+function folioBuildResolvedNoteFragment(resolved,ref){
+ const mediaContext={path:resolved.isSameDoc?ref.path:(zipFile(state.zip,ref.path)?.name||ref.path),zip:state.zip,loadToken:state.loadToken,jobs:[],keys:new Set(),bytes:0};
+ const content=buildNoteContent(resolved.note,mediaContext);
+ if(!content.textContent.trim()&&!content.querySelector('img,math'))return null;
+ return {content,mediaContext,note:resolved.note};
+}
+function folioResolveWordLinkNoteSync(a){
  if(!state.book||!a?.isConnected)return null;
  const path=state.spine[state.chapter]?.path;
  const ref=splitRef(path,a.getAttribute('data-book-href'));
  if(ref.external||!ref.hash)return null;
- const doc=await findNoteDocument(ref.path);
- if(!doc)return null;
- const target=doc.getElementById(ref.hash)||doc.getElementsByName(ref.hash)[0];
- const note=findNoteBody(target);if(!note)return null;
- const mediaContext={path:doc===$('readerFrame').contentDocument?ref.path:(zipFile(state.zip,ref.path)?.name||ref.path),zip:state.zip,loadToken:state.loadToken,jobs:[],keys:new Set(),bytes:0};
- const content=buildNoteContent(note,mediaContext);
- if(!content.textContent.trim()&&!content.querySelector('img,math'))return null;
- return {content,ref,anchor:a};
+ const resolved=folioResolveNoteSync(ref.path,ref.hash);
+ if(!resolved)return null;
+ const built=folioBuildResolvedNoteFragment(resolved,ref);
+ return built?{content:built.content,ref,anchor:a}:null;
+}
+async function folioResolveWordLinkNote(a){
+ const sync=folioResolveWordLinkNoteSync(a);
+ if(sync)return sync;
+ if(!state.book||!a?.isConnected)return null;
+ const path=state.spine[state.chapter]?.path;
+ const ref=splitRef(path,a.getAttribute('data-book-href'));
+ if(ref.external||!ref.hash)return null;
+ const resolved=await folioResolveNoteAsync(ref.path,ref.hash);
+ if(!resolved)return null;
+ const built=folioBuildResolvedNoteFragment(resolved,ref);
+ return built?{content:built.content,ref,anchor:a}:null;
 }
 function folioOpenWordLookupFromAnchor(a){
  const base=folioLinkBaseText(a).replace(/\u2019/g,"'");
@@ -1021,13 +1242,11 @@ async function openNotePreview(a){
  try{
   const ref=splitRef(path,a.getAttribute('data-book-href'));
   if(ref.external||!ref.hash)return false;
-  const doc=await findNoteDocument(ref.path);
-  if(token!==notePreview.request||book!==state.book||!doc||!folioNoteAnchorVisible(a,$('readerFrame').contentDocument))return false;
-  const target=doc.getElementById(ref.hash)||doc.getElementsByName(ref.hash)[0];
-  const note=findNoteBody(target);if(!note)return false;
-  const mediaContext={path:doc===$('readerFrame').contentDocument?ref.path:(zipFile(state.zip,ref.path)?.name||ref.path),zip:state.zip,loadToken:state.loadToken,jobs:[],keys:new Set(),bytes:0};
-  const content=buildNoteContent(note,mediaContext);
-  if(!content.textContent.trim()&&!content.querySelector('img,math'))return false;
+  const resolved=folioResolveNoteSync(ref.path,ref.hash)||await folioResolveNoteAsync(ref.path,ref.hash);
+  if(token!==notePreview.request||book!==state.book||!resolved||!folioNoteAnchorVisible(a,$('readerFrame').contentDocument))return false;
+  const built=folioBuildResolvedNoteFragment(resolved,ref);
+  if(!built)return false;
+  const {content,mediaContext,note}=built;
   if(!$('folioWordCard').hidden)return false;
   const wordRef=a.hasAttribute('data-folio-word-ref');
   const label=wordRef?'Word note':(/endnote/i.test(folioEpubType(note))?'Endnote':'Footnote');
@@ -1041,8 +1260,11 @@ async function openNotePreview(a){
    btn.addEventListener('click',()=>folioOpenWordLookupFromAnchor(a));
    bar.append(btn);host.append(bar);
   }
-  const popup=$('folioNotePopup');popup.style.visibility='hidden';popup.hidden=false;popup.scrollTop=0;notePreview.link=a;
-  if(!positionNotePopup(a)){notePreview.link=null;folioClearNotePopupContent();return false;}popup.style.visibility='';if(mediaContext.jobs.length)void folioLoadNoteMedia(mediaContext,a,book).catch(err=>console.warn('Cannot load note illustrations',err));return true;
+  const popup=$('folioNotePopup');popup.classList.remove('is-open');popup.style.visibility='hidden';popup.hidden=false;popup.scrollTop=0;notePreview.link=a;
+  if(!positionNotePopup(a)){notePreview.link=null;folioClearNotePopupContent();return false;}
+  popup.style.visibility='';popup.classList.add('is-open');
+  if(mediaContext.jobs.length)void folioLoadNoteMedia(mediaContext,a,book).catch(err=>console.warn('Cannot load note illustrations',err));
+  return true;
  }catch(err){console.warn('Cannot preview EPUB note',err);return false}
  finally{if(token===notePreview.request){
   notePreview.pending=null;

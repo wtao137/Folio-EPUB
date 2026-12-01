@@ -178,11 +178,11 @@ window.visualViewport?.addEventListener('scroll',folioClampWordCard,{passive:tru
 function hideWordCard(){
  wordLookup.trialOwner=null;wordLookup.source=null;wordLookup.bookNoteAnchor=null;wordLookup.id++;wordLookup.word='';wordLookup.surface='';wordLookup.loading=false;
  wordLookup.request?.abort?.();wordLookup.request=null;
- stopDictionaryAudio();folioSetEnhancedSettings(false);
+ stopDictionaryAudio();
  const bookNote=$('wordBookNoteSection');if(bookNote){bookNote.hidden=true;bookNote.replaceChildren();}
  if($('wordReadHere'))$('wordReadHere').hidden=true;
  if($('wordBookNoteJump'))$('wordBookNoteJump').hidden=true;
- const card=$('folioWordCard');card.hidden=true;
+ const card=$('folioWordCard');card.classList.remove('is-open');card.hidden=true;
  card.style.removeProperty('visibility');card.style.removeProperty('left');card.style.removeProperty('top');card.style.removeProperty('max-height');card.style.removeProperty('max-width');delete card.dataset.compact;
 }
 function handleWordClick(event){
@@ -196,23 +196,9 @@ function handleWordClick(event){
 // Folio uses direct HTTPS dictionary APIs from the browser only.
 // Third-party sources require network access and may enforce CORS policies;
 // no local server, proxy, or book upload is needed to read EPUBs offline.
-// UAPI requires a personal API key for cross-origin browser requests.
-const UAPI_SESSION_NAME='folio_uapi_personal_key_v12';
-let volatileUapiKey='';
-function uapiKey(){try{return sessionStorage.getItem(UAPI_SESSION_NAME)||volatileUapiKey}catch{return volatileUapiKey}}
-function normalizeUapi(json){
- const e=json?.entry||json?.data?.entry||json?.data||{};
- if(json?.found===false||!e||typeof e!=='object')return {en:[],zh:[]};
- const strings=a=>Array.isArray(a)?a.filter(x=>typeof x==='string'&&x.trim()).slice(0,2):[];
- const en=Array.isArray(e.english_definitions)?e.english_definitions.slice(0,7).map(x=>({pos:String(x.part_of_speech||x.pos||''),text:String(x.definition||x.meaning||'').trim(),examples:strings(x.examples)})).filter(x=>x.text):[];
- const zh=Array.isArray(e.definitions)?e.definitions.slice(0,6).map(x=>({pos:String(x.part_of_speech||x.pos||''),text:String(x.meaning||x.definition||'')})).filter(x=>/[\u3400-\u9fff]/.test(x.text)):[];
- const phon=e.phonetics||{};const us=phon.us||{},uk=phon.uk||{};
- const safeAudio=value=>{if(typeof value!=='string'||!value)return '';try{const u=new URL(value,'https://uapis.cn');return u.protocol==='https:'&&(u.hostname==='uapis.cn'||u.hostname.endsWith('.uapis.cn'))?u.href:''}catch{return ''}};
- return {en,zh,usIPA:String(us.text||''),ukIPA:String(uk.text||''),usAudio:safeAudio(us.audio),ukAudio:safeAudio(uk.audio),enSource:'UAPI',zhSource:'UAPI'};
-}
-async function fetchJSON(url,signal,extras={}){
- // A separate timeout signal prevents third-party services from blocking word lookup.
- const timeout=AbortSignal.timeout?.(5500);
+async function fetchJSON(url,signal,extras={},timeoutMs=3000){
+ // A short bounded timeout prevents unresponsive third-party services from stalling word lookup.
+ const timeout=AbortSignal.timeout?.(timeoutMs);
  const combined=signal&&timeout&&AbortSignal.any?AbortSignal.any([signal,timeout]):signal||timeout;
  const res=await fetch(url,{method:'GET',headers:{Accept:'application/json',...extras},signal:combined,credentials:'omit'});
  if(!res.ok)throw Error('HTTP '+res.status);
@@ -221,7 +207,7 @@ async function fetchJSON(url,signal,extras={}){
 // No same-origin server helper: dictionary requests go directly to HTTPS
 // endpoints and fail gracefully if an endpoint does not allow browser CORS.
 async function folioChineseDictionaryJSON(word,signal){
- return fetchJSON('https://3325.cn/api/word/'+encodeURIComponent(word),signal);
+ return fetchJSON('https://3325.cn/api/word/'+encodeURIComponent(word),signal,{},2600);
 }
 function normalize3325(json){
  const entry=json?.data||{};
@@ -376,10 +362,9 @@ function folioSelectGlance(word,english){
 function renderWordLookup(){
  const entry=wordLookup.data||{},english=entry.en||[],chinese=entry.zh||[];
  const candidate=wordLookup.word||wordLookup.surface;
+ const hasBookNote=!$('wordBookNoteSection')?.hidden;
  $('wordLemma').hidden=(!candidate||candidate===wordLookup.surface);
  $('wordLemma').textContent=candidate&&candidate!==wordLookup.surface?'Dictionary form: '+candidate:'';
- $('wordVocabLink').href='https://www.vocabulary.com/dictionary/'+encodeURIComponent(candidate);
- $('wordICibaLink').href='https://3325.cn/dict/'+encodeURIComponent(candidate);
  const line=(x,example=true)=>`<p class="word-definition">${x.pos?`<span class="word-pos">${escapeHTML(x.pos)}</span>`:''}${escapeHTML(x.text)}</p>${example&&x.examples?.[0]?`<p class="word-example">${escapeHTML(x.examples[0])}</p>`:''}`;
  const en=[],selected=folioSelectGlance(candidate,english);
  if(selected.glance.length){
@@ -397,19 +382,23 @@ function renderWordLookup(){
    en.push('<p class="word-loading" role="status">Checking dictionary definitions…</p>');
   }
  }else if(wordLookup.loading)en.push('<p class="word-loading" role="status">Looking up English meanings…</p>');
- else en.push('<p class="word-unavailable">English explanation unavailable from online sources. Vocabulary.com can still be opened below.</p>');
+ else if(!hasBookNote)en.push('<p class="word-unavailable">No online English definition found.</p>');
  const zh=[];
  if(chinese.length){
   zh.push('<div class="word-separator"></div><div class="word-zh-block"><h4>中文释义</h4>');
   for(const x of chinese.slice(0,4))zh.push(line(x,false));
   zh.push('<div class="word-source">'+escapeHTML(entry.zhSource||'3325 英语词典')+'</div></div>');
- }else if(wordLookup.loading)zh.push('<div class="word-zh-block"><h4>中文释义</h4><p class="word-loading">Checking Chinese meanings…</p></div>');
+ }else if(wordLookup.loading&&!hasBookNote)zh.push('<div class="word-zh-block"><h4>中文释义</h4><p class="word-loading">Checking Chinese meanings…</p></div>');
  const detail=$('wordDetail'),englishSection=$('wordEnglishSection'),chineseSection=$('wordChineseSection');
- // When a user has scrolled into Chinese, keep it under the same viewport
- // point even if a late English response increases the content above it.
- const visibleTop=detail.getBoundingClientRect().top;
- const oldZhTop=chineseSection.getBoundingClientRect().top;
- const preserveChinese=chineseSection.getBoundingClientRect().bottom>visibleTop+2&&oldZhTop<=visibleTop+12&&detail.scrollTop>4;
+ // Only measure viewport position when the user has scrolled into the Chinese section;
+ // skipping getBoundingClientRect() on initial open avoids 3 forced reflows.
+ let preserveChinese=false,oldZhTop=0;
+ if(detail.scrollTop>4){
+  const visibleTop=detail.getBoundingClientRect().top;
+  const zhRect=chineseSection.getBoundingClientRect();
+  oldZhTop=zhRect.top;
+  preserveChinese=zhRect.bottom>visibleTop+2&&oldZhTop<=visibleTop+12;
+ }
  const enHTML=en.join(''),zhHTML=zh.join('');
  if(englishSection.innerHTML!==enHTML)englishSection.innerHTML=enHTML;
  if(chineseSection.innerHTML!==zhHTML)chineseSection.innerHTML=zhHTML;
@@ -418,8 +407,9 @@ function renderWordLookup(){
  if(chinese.length)syncLookupFonts();
  $('wordUSIPA').textContent=entry.usIPA?`/${entry.usIPA}/`:'';
  $('wordUKIPA').textContent=entry.ukIPA?`/${entry.ukIPA}/`:'';
- $('wordUS').title=entry.usAudio?'Recorded US pronunciation · '+(entry.audioSource||entry.enSource||'dictionary'):'US pronunciation using your browser voice';
- $('wordUK').title=entry.ukAudio?'Recorded UK pronunciation · '+(entry.audioSource||entry.enSource||'dictionary'):'UK pronunciation using your browser voice';
+ const preferBrowser=state.settings?.dictBrowserAudio!==false;
+ $('wordUS').title=!preferBrowser&&entry.usAudio?'Recorded US pronunciation · '+(entry.enSource||'dictionary'):'US pronunciation using your English reading voice';
+ $('wordUK').title=!preferBrowser&&entry.ukAudio?'Recorded UK pronunciation · '+(entry.enSource||'dictionary'):'UK pronunciation using your browser voice';
 }
 function hasWordResult(){const d=wordLookup.data||{};return !!((d.en||[]).length||(d.zh||[]).length)}
 function showWordLookup(word,rect,sourceFrame=$('readerFrame'),opts={}){
@@ -430,59 +420,96 @@ function showWordLookup(word,rect,sourceFrame=$('readerFrame'),opts={}){
  wordLookup.source=opts?.sourceEl?{el:opts.sourceEl,node:opts.sourceNode||null,offset:opts.sourceOffset||0}:null;
  wordLookup.bookNoteAnchor=opts?.bookNoteAnchor||null;
  stopDictionaryAudio();
- folioSetEnhancedSettings(false);$('wordChineseJump').hidden=true;
+ $('wordChineseJump').hidden=true;
  const readBtn=$('wordReadHere');if(readBtn)readBtn.hidden=!(wordLookup.source?.el&&!folioVirtualTrial);
  const jumpBtn=$('wordBookNoteJump');if(jumpBtn)jumpBtn.hidden=!wordLookup.bookNoteAnchor;
  const bookNote=$('wordBookNoteSection');if(bookNote){bookNote.hidden=true;bookNote.replaceChildren();}
  $('wordTitle').textContent=word;$('wordUSIPA').textContent='';$('wordUKIPA').textContent='';$('wordAudioInfo').textContent='';
  $('wordEnglishSection').innerHTML='';$('wordChineseSection').innerHTML='';$('wordDetail').scrollTop=0;
- if(opts?.bookNoteAnchor&&typeof folioResolveWordLinkNote==='function'){
-  void folioResolveWordLinkNote(opts.bookNoteAnchor).then(resolved=>{
-   if(!resolved||id!==wordLookup.id||$('folioWordCard').hidden||!bookNote)return;
+ // Populate the book's own glossary note synchronously when cached so the card
+ // opens immediately with zero height jump or async delay.
+ let syncBookNote=false;
+ if(opts?.bookNoteAnchor&&bookNote){
+  const instant=typeof folioResolveWordLinkNoteSync==='function'?folioResolveWordLinkNoteSync(opts.bookNoteAnchor):null;
+  if(instant){
    const h=document.createElement('h4');h.textContent='In this book';
-   bookNote.replaceChildren(h,...resolved.content.childNodes);
-   bookNote.hidden=false;
-  }).catch(()=>{});
+   bookNote.replaceChildren(h,...instant.content.childNodes);
+   bookNote.hidden=false;syncBookNote=true;
+  }else if(typeof folioResolveWordLinkNote==='function'){
+   void folioResolveWordLinkNote(opts.bookNoteAnchor).then(resolved=>{
+    if(!resolved||id!==wordLookup.id||$('folioWordCard').hidden||!bookNote)return;
+    const h=document.createElement('h4');h.textContent='In this book';
+    bookNote.replaceChildren(h,...resolved.content.childNodes);
+    bookNote.hidden=false;
+    renderWordLookup();
+   }).catch(()=>{});
+  }
  }
- const key=uapiKey(),cacheName=clean+'|'+(key?'enhanced':'basic'),cached=folioGetCachedWord(cacheName);
+ const cacheName=clean,cached=folioGetCachedWord(cacheName);
  if(cached)Object.assign(wordLookup,{word:cached.word,data:cached.data,loading:false});
- const card=$('folioWordCard');card.style.visibility='hidden';card.hidden=false;card.scrollTop=0;
+ const card=$('folioWordCard');
+ card.classList.remove('is-open');card.style.visibility='hidden';card.hidden=false;card.scrollTop=0;
  renderWordLookup();
- const frame=sourceFrame.getBoundingClientRect();positionWordCard(frame,rect);card.style.visibility='';
+ const frame=sourceFrame.getBoundingClientRect();positionWordCard(frame,rect);
+ card.style.visibility='';card.classList.add('is-open');
  if(cached)return;
  const signal=wordLookup.request.signal;
  const render=()=>{if(id===wordLookup.id&&!signal.aborted)renderWordLookup()};
- const tryCandidate=async index=>{
-  if(signal.aborted||id!==wordLookup.id)return;
-  const candidate=candidates[index];wordLookup.word=candidate;wordLookup.data={zh:[],en:[]};wordLookup.loading=true;
-  render();
-  const apply=(res,type)=>{
-   if(id!==wordLookup.id||signal.aborted)return;
-   const prev=wordLookup.data||{};
-   if(type==='zh')wordLookup.data={...prev,zh:res.zh?.length?res.zh:prev.zh,zhSource:res.zh?.length?res.zhSource:prev.zhSource,usIPA:prev.usIPA||res.usIPA,ukIPA:prev.ukIPA||res.ukIPA};
-   if(type==='en')wordLookup.data={...prev,en:prev.enPriority==='uapi'?prev.en:(res.en?.length?res.en:prev.en),enSource:prev.enPriority==='uapi'?prev.enSource:(res.en?.length?res.enSource:prev.enSource),usIPA:prev.usIPA||res.usIPA,ukIPA:prev.ukIPA||res.ukIPA,usAudio:prev.usAudio||res.usAudio,ukAudio:prev.ukAudio||res.ukAudio};
-   if(type==='datamuse'&&!prev.en?.length)wordLookup.data={...prev,en:res.en||[],enSource:res.enSource,usIPA:prev.usIPA||res.usIPA};
-   if(type==='uapi')wordLookup.data={...prev,en:res.en?.length?res.en:prev.en,enSource:res.en?.length?'UAPI':prev.enSource,enPriority:res.en?.length?'uapi':prev.enPriority,zh:prev.zh?.length?prev.zh:res.zh,zhSource:prev.zh?.length?prev.zhSource:res.zhSource,usIPA:res.usIPA||prev.usIPA,ukIPA:res.ukIPA||prev.ukIPA,usAudio:res.usAudio||prev.usAudio,ukAudio:prev.ukAudio||res.ukAudio,audioSource:res.usAudio||res.ukAudio?'UAPI':prev.audioSource};
-   render();
-  };
-  const zh=folioChineseDictionaryJSON(candidate,signal).then(r=>apply(normalize3325(r),'zh')).catch(()=>{});
-  const en=fetchJSON('https://api.dictionaryapi.dev/api/v2/entries/en/'+encodeURIComponent(candidate),signal).then(r=>apply(normalizeEnglishDictionary(r),'en')).catch(()=>{});
-  const enhanced=key?fetchJSON('https://uapis.cn/api/v1/dictionary/lookup?word='+encodeURIComponent(candidate),signal,{Authorization:'Bearer '+key}).then(r=>{if(signal.aborted||id!==wordLookup.id)return;const result=normalizeUapi(r);apply(result,'uapi');$('wordUapiStatus').textContent=result.en?.length?'Enhanced definitions active':'UAPI returned no English meanings for this word.'}).catch(e=>{if(!signal.aborted&&id===wordLookup.id)$('wordUapiStatus').textContent='UAPI unavailable: '+(e.message||'request failed')+'. Showing public dictionary definitions.'}):Promise.resolve();
-  await Promise.allSettled([zh,en,enhanced]);
-  if(signal.aborted||id!==wordLookup.id)return;
-  if(!(wordLookup.data?.en||[]).length){
-   // Datamuse remains a fallback, not a replacement for an English dictionary.
-   try{const dm=await fetchJSON('https://api.datamuse.com/words?sp='+encodeURIComponent(candidate)+'&md=dr&ipa=1&max=3',signal);apply(normalizeDatamuse(dm,candidate),'datamuse')}catch{}
+ const apply=(res,type,matchedWord)=>{
+  if(id!==wordLookup.id||signal.aborted||!res)return;
+  const prev=wordLookup.data||{};
+  if(type==='zh'){
+   if(!(res.zh?.length||res.usIPA||res.ukIPA))return;
+   wordLookup.data={...prev,zh:res.zh?.length?res.zh:prev.zh,zhSource:res.zh?.length?res.zhSource:prev.zhSource,usIPA:prev.usIPA||res.usIPA,ukIPA:prev.ukIPA||res.ukIPA};
+  }else if(type==='en'){
+   if(!(res.en?.length||res.usIPA||res.ukIPA||res.usAudio||res.ukAudio))return;
+   if(matchedWord&&!prev.en?.length)wordLookup.word=matchedWord;
+   wordLookup.data={...prev,en:res.en?.length?res.en:prev.en,enSource:res.en?.length?res.enSource:prev.enSource,usIPA:prev.usIPA||res.usIPA,ukIPA:prev.ukIPA||res.ukIPA,usAudio:prev.usAudio||res.usAudio,ukAudio:prev.ukAudio||res.ukAudio};
+  }else if(type==='datamuse'&&!prev.en?.length){
+   if(!res.en?.length)return;
+   if(matchedWord)wordLookup.word=matchedWord;
+   wordLookup.data={...prev,en:res.en,enSource:res.enSource,usIPA:prev.usIPA||res.usIPA};
   }
-  if(signal.aborted||id!==wordLookup.id)return;
-  if(!hasWordResult()&&index+1<candidates.length)return tryCandidate(index+1);
-  wordLookup.loading=false;
-  folioCacheWord(cacheName,wordLookup.word,wordLookup.data);render();
+  render();
  };
- void tryCandidate(0);
+ // Decouple English and Chinese lookups so a slow or unreachable Chinese endpoint
+ // never blocks English definitions or lemma fallback (e.g. trying -> try).
+ const fetchEnglish=async()=>{
+  for(let i=0;i<candidates.length;i++){
+   if(signal.aborted||id!==wordLookup.id)return;
+   const cand=candidates[i];
+   try{
+    const r=await fetchJSON('https://api.dictionaryapi.dev/api/v2/entries/en/'+encodeURIComponent(cand),signal,{},2800);
+    const norm=normalizeEnglishDictionary(r);
+    if(norm.en.length){apply(norm,'en',cand);return;}
+    apply(norm,'en',cand);
+   }catch{}
+   if(signal.aborted||id!==wordLookup.id)return;
+   try{
+    const dm=await fetchJSON('https://api.datamuse.com/words?sp='+encodeURIComponent(cand)+'&md=dr&ipa=1&max=3',signal,{},2400);
+    const norm=normalizeDatamuse(dm,cand);
+    if(norm.en.length){apply(norm,'datamuse',cand);return;}
+   }catch{}
+  }
+ };
+ const fetchChinese=async()=>{
+  for(let i=0;i<Math.min(candidates.length,3);i++){
+   if(signal.aborted||id!==wordLookup.id)return;
+   const cand=candidates[i];
+   try{
+    const r=await folioChineseDictionaryJSON(cand,signal);
+    const norm=normalize3325(r);
+    if(norm.zh.length){apply(norm,'zh',cand);return;}
+   }catch{return;}
+  }
+ };
+ void Promise.allSettled([fetchEnglish(),fetchChinese()]).then(()=>{
+  if(signal.aborted||id!==wordLookup.id)return;
+  wordLookup.loading=false;
+  folioCacheWord(cacheName,wordLookup.word,wordLookup.data);
+  render();
+ });
 }
-function folioSetEnhancedSettings(open){const panel=$('wordEnhancedPanel');panel.hidden=!open;$('wordEnhancedToggle').setAttribute('aria-expanded',String(open));if(open){$('wordUapiKey').value=uapiKey();$('wordUapiStatus').textContent=uapiKey()?'Personal key configured for this tab.':'Optional: basic dictionary lookup works without a key.'}else{$('wordUapiKey').value='';panel.scrollTop=0;}}
-function showEnhancedSettings(){folioSetEnhancedSettings($('wordEnhancedPanel').hidden)}
 function folioJumpToChineseDefinition(){
  const card=$('folioWordCard'),section=$('wordChineseSection');if(!section.textContent.trim())return;
  const scroller=card.dataset.compact==='true'?card:$('wordDetail');
@@ -490,19 +517,31 @@ function folioJumpToChineseDefinition(){
  section.focus({preventScroll:true});
 }
 $('wordChineseJump').addEventListener('click',folioJumpToChineseDefinition);
-$('wordEnhancedToggle').addEventListener('click',showEnhancedSettings);
-$('wordUapiSave').addEventListener('click',()=>{
- const key=$('wordUapiKey').value.trim();if(!key){$('wordUapiStatus').textContent='Enter your own key, or use the public dictionaries without one.';return}
- volatileUapiKey=key;try{sessionStorage.setItem(UAPI_SESSION_NAME,key)}catch{}
- wordLookup.cache.clear();$('wordUapiStatus').textContent='Key activated for this tab. Click another word to use enhanced lookup.';
-});
-$('wordUapiClear').addEventListener('click',()=>{volatileUapiKey='';try{sessionStorage.removeItem(UAPI_SESSION_NAME)}catch{}$('wordUapiKey').value='';wordLookup.cache.clear();$('wordUapiStatus').textContent='Key cleared. Public dictionary lookup remains enabled.'});
+function folioCleanVoiceName(voice){
+ if(!voice?.name)return 'Browser voice';
+ return String(voice.name).replace(/^Microsoft\s+/i,'').replace(/\s+Online\s*\(Natural\)/i,' · Natural').replace(/\s*-\s*English.*$/i,'').trim()||'Browser voice';
+}
+function folioPickDictionaryVoice(accent){
+ const synth=window.speechSynthesis;
+ const voices=state.voices?.length?state.voices:(synth?.getVoices?.()||[]);
+ const primaryEn=typeof chooseVoice==='function'?chooseVoice('en'):null;
+ const rankVoice=v=>(/natural|online/i.test(v.name)?0:/Microsoft/i.test(v.name)?1:v.default?2:3);
+ if(accent==='uk'){
+  if(primaryEn&&/^en-GB\b/i.test(primaryEn.lang||''))return primaryEn;
+  const gb=voices.filter(v=>/^en-GB\b/i.test(v.lang||'')).sort((a,b)=>rankVoice(a)-rankVoice(b))[0];
+  return gb||primaryEn||voices.find(v=>/^en\b/i.test(v.lang||''))||null;
+ }
+ if(primaryEn)return primaryEn;
+ const us=voices.filter(v=>/^en-US\b/i.test(v.lang||'')).sort((a,b)=>rankVoice(a)-rankVoice(b))[0];
+ return us||voices.find(v=>/^en\b/i.test(v.lang||''))||null;
+}
 function speakDictionaryFallback(word,accent){
  const synth=window.speechSynthesis;if(!synth){$('wordAudioInfo').textContent='Pronunciation not available';return}
- const voices=synth.getVoices(),loc=accent==='uk'?'en-GB':'en-US';
- const voice=voices.find(v=>v.lang?.toLowerCase()===loc.toLowerCase())||voices.find(v=>v.lang?.toLowerCase().startsWith('en'));
- const u=new SpeechSynthesisUtterance(word);u.lang=loc;u.rate=.88;if(voice)u.voice=voice;
- if(folioVirtualTrial?.speechActive)stopSpeech();synth.cancel();synth.speak(u);$('wordAudioInfo').textContent=(accent==='uk'?'UK':'US')+' · browser speech (not recorded audio)';
+ const voice=folioPickDictionaryVoice(accent);
+ const loc=voice?.lang||(accent==='uk'?'en-GB':'en-US');
+ const u=new SpeechSynthesisUtterance(word);u.lang=loc;u.rate=.92;if(voice)u.voice=voice;
+ if(folioVirtualTrial?.speechActive)stopSpeech();synth.cancel();synth.speak(u);
+ $('wordAudioInfo').textContent=(accent==='uk'?'UK':'US')+' · '+folioCleanVoiceName(voice);
 }
 function stopDictionaryAudio(){
  wordLookup.audioToken=(wordLookup.audioToken||0)+1;
@@ -513,33 +552,25 @@ function stopDictionaryAudio(){
 function playDictionaryAudio(accent){
  if(!wordLookup.word)return;
  const d=wordLookup.data||{},word=wordLookup.word;
- const options=accent==='us'?[{src:d.usAudio,source:d.audioSource||d.enSource||'Online dictionary'}]:[{src:d.ukAudio,source:d.audioSource||d.enSource||'Online dictionary'}];
- stopDictionaryAudio();const token=wordLookup.audioToken;
+ stopDictionaryAudio();
+ if(state.settings?.dictBrowserAudio!==false){
+  speakDictionaryFallback(word,accent);
+  return;
+ }
+ const options=accent==='us'?[{src:d.usAudio,source:d.enSource||'Online dictionary'}]:[{src:d.ukAudio,source:d.enSource||'Online dictionary'}];
+ const token=wordLookup.audioToken;
  const next=async n=>{
   if(token!==wordLookup.audioToken)return;
   if(n>=options.length){speakDictionaryFallback(word,accent);return}
   const url=options[n]?.src;
-  if(!url||!/^https:\/\/(uapis\.cn|[\w.-]+\.uapis\.cn|api\.dictionaryapi\.dev|ssl\.gstatic\.com|[\w.-]*\.wikimedia\.org)\//.test(url)){next(n+1);return}
-  let playbackURL=url,objectURL='';
+  if(!url||!/^https:\/\/(api\.dictionaryapi\.dev|ssl\.gstatic\.com|[\w.-]*\.wikimedia\.org)\//.test(url)){next(n+1);return}
   try{
-   // UAPI's browser CORS policy requires Authorization even for recorded MP3s.
-   // An <audio src> element cannot send custom headers, so fetch a blob first.
-   if(new URL(url).hostname==='uapis.cn'||new URL(url).hostname.endsWith('.uapis.cn')){
-    const key=uapiKey();if(!key)throw Error('No API key');
-    const timeout=AbortSignal.timeout?.(7500);
-    const r=await fetch(url,{headers:{Authorization:'Bearer '+key},credentials:'omit',signal:timeout});
-    if(!r.ok)throw Error('Audio HTTP '+r.status);
-    const blob=await r.blob();if(!blob.size||blob.type&&!(blob.type.startsWith('audio/')||blob.type==='application/octet-stream'))throw Error('Not audio');
-    objectURL=URL.createObjectURL(blob);playbackURL=objectURL;
-   }
-   if(token!==wordLookup.audioToken){if(objectURL)URL.revokeObjectURL(objectURL);return}
-   const a=new Audio(playbackURL);wordLookup.audio=a;wordLookup.audioBlobUrl=objectURL;
-   a.onended=()=>{if(wordLookup.audio===a&&wordLookup.audioBlobUrl){URL.revokeObjectURL(wordLookup.audioBlobUrl);wordLookup.audioBlobUrl=''}};
-   a.onerror=()=>{if(wordLookup.audio===a){if(wordLookup.audioBlobUrl){URL.revokeObjectURL(wordLookup.audioBlobUrl);wordLookup.audioBlobUrl=''};next(n+1)}};
+   if(token!==wordLookup.audioToken)return;
+   const a=new Audio(url);wordLookup.audio=a;
+   a.onerror=()=>{if(wordLookup.audio===a)next(n+1)};
    $('wordAudioInfo').textContent=(accent==='uk'?'UK':'US')+' · '+options[n].source;
    await a.play();
   }catch{
-   if(objectURL&&objectURL!==wordLookup.audioBlobUrl)URL.revokeObjectURL(objectURL);
    if(token===wordLookup.audioToken)next(n+1);
   }
  };

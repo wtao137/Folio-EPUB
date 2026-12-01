@@ -158,7 +158,7 @@ async function importFiles(files){const valid=[...files].filter(f=>/\.epub$/i.te
  folioRememberHotZip(record,zip);
  const oldCover=state.coverUrls.get(id);if(oldCover){URL.revokeObjectURL(oldCover);state.coverUrls.delete(id)}
  done++;if(!first)first=id}catch(e){console.error(e);notify(`${file.name}: ${e.message}`)}}await refreshLibrary();if(first)await openBook(first);if(done>1)notify(`Imported ${done} books`)}finally{loading(false)}}
-async function openBook(id){if(folioVirtualTrial)return;if(pendingBookRemovals.has(id))return;folioCancelProgressiveWrap();folioCancelCodeFocusJob();folioResetReadingHistory();$('folioTocFilter').value='';folioStopPointerNavigation(true);stopFolioHeldNavigation();cancelFolioWheelQueue();cancelNeighborPreparation();folioBoundaryNavigation=null;resetFolioSearch();const record=getBookRecord(id);if(!record){notify('Could not find that book');return}if(state.book){folioDrainIncrementalPageJob();flushFolioAnchor();saveProgress();flushFolioProgress()}state.noteReturn=null;$('noteBack').hidden=true;stopSpeech();closeDrawer();closeIllustration(false);closeTablePreview(false);hideNotePopup();if(!$('folioWordCard').hidden)hideWordCard();folioCancelChapterMount();folioCancelIncrementalPageJob();state.renderToken++;folioCancelScheduledPagination();folioSetPageIndexPending($('readerFrame').contentDocument,false);folioRetireChapterRequest();cancelPendingChapterStage();folioClearNativePlanExchanges();const token=++state.loadToken;folioCancelStaleZipJobs(state.zip);loading(true,'Preparing your reading space…');try{const [zip]=await Promise.all([folioOpenZip(record,token),folioEnsureTypesetter(),folioEnsureBundledFont(state.settings.enFont)]);const cachedMetadata=folioReusableBookMetadata(record,zip);const parsed=cachedMetadata||await parseBook(zip,record.filename||record.title,{includeCover:false});if(token!==state.loadToken||pendingBookRemovals.has(id))return;folioCancelAssetSweep();const warm=folioTakeHotReader(record,zip);for(const u of state.urls.values())URL.revokeObjectURL(u);state.urls.clear();folioAssetByteSizes.clear();folioAssetPins.clear();state.chapterCache.clear();if(warm){for(const [key,value] of warm.chapters)state.chapterCache.set(key,value);for(const [key,url] of warm.urls)state.urls.set(key,url);for(const [key,bytes] of warm.bytes)folioAssetByteSizes.set(key,bytes)}state.noteDocCache.clear();state.preparePromises.clear();state.styleCache.clear();folioReleaseToc();state.zip=zip;state.book=record;state.chapter=-1;state.readingAnchor=null;state.meta=parsed;state.manifest=parsed.manifest;state.svgResourcePaths=new Set([...parsed.manifest.values()].filter(item=>item.mediaType==='image/svg+xml').map(item=>item.path));state.spine=parsed.spine;state.toc=parsed.toc;record.lastOpened=Date.now();if(!cachedMetadata){record.parsedMeta=folioStoredBookMetadata(parsed);record.parsedMetaVersion=FOLIO_PARSED_METADATA_VERSION;}if(!state.db)state.temporary.set(id,record);
+async function openBook(id){if(folioVirtualTrial)return;if(pendingBookRemovals.has(id))return;folioCancelProgressiveWrap();folioCancelCodeFocusJob();folioResetReadingHistory();$('folioTocFilter').value='';folioStopPointerNavigation(true);stopFolioHeldNavigation();cancelFolioWheelQueue();cancelNeighborPreparation();folioBoundaryNavigation=null;resetFolioSearch();const record=getBookRecord(id);if(!record){notify('Could not find that book');return}if(state.book){folioDrainIncrementalPageJob();flushFolioAnchor();saveProgress();flushFolioProgress()}state.noteReturn=null;$('noteBack').hidden=true;stopSpeech();closeDrawer();closeIllustration(false);closeTablePreview(false);hideNotePopup();if(!$('folioWordCard').hidden)hideWordCard();folioCancelChapterMount();folioCancelIncrementalPageJob();state.renderToken++;folioCancelScheduledPagination();folioSetPageIndexPending($('readerFrame').contentDocument,false);folioRetireChapterRequest();cancelPendingChapterStage();folioClearNativePlanExchanges();const token=++state.loadToken;folioCancelStaleZipJobs(state.zip);loading(true,'Preparing your reading space…');try{const [zip]=await Promise.all([folioOpenZip(record,token),folioEnsureTypesetter(),folioEnsureBundledFont(state.settings.enFont)]);const cachedMetadata=folioReusableBookMetadata(record,zip);const parsed=cachedMetadata||await parseBook(zip,record.filename||record.title,{includeCover:false});if(token!==state.loadToken||pendingBookRemovals.has(id))return;folioCancelAssetSweep();const warm=folioTakeHotReader(record,zip);for(const u of state.urls.values())URL.revokeObjectURL(u);state.urls.clear();folioAssetByteSizes.clear();folioAssetPins.clear();state.chapterCache.clear();if(warm){for(const [key,value] of warm.chapters)state.chapterCache.set(key,value);for(const [key,url] of warm.urls)state.urls.set(key,url);for(const [key,bytes] of warm.bytes)folioAssetByteSizes.set(key,bytes)}state.noteDocCache.clear();folioClearNoteSources?.();state.preparePromises.clear();state.styleCache.clear();folioReleaseToc();state.zip=zip;state.book=record;state.chapter=-1;state.readingAnchor=null;state.meta=parsed;state.manifest=parsed.manifest;state.svgResourcePaths=new Set([...parsed.manifest.values()].filter(item=>item.mediaType==='image/svg+xml').map(item=>item.path));state.spine=parsed.spine;state.toc=parsed.toc;record.lastOpened=Date.now();if(!cachedMetadata){record.parsedMeta=folioStoredBookMetadata(parsed);record.parsedMetaVersion=FOLIO_PARSED_METADATA_VERSION;}if(!state.db)state.temporary.set(id,record);
  $('emptyView').hidden=true;$('readerView').hidden=false;$('app').classList.add('reader-active');setRail(false);$('topTitle').textContent=record.title;$('topTitle').title=record.title;$('topSubtitle').textContent=record.author||'Enjoy your reading';$('topSubtitle').title=record.author||'';setButtonState();const pos=state.progress[id];await renderChapter(Math.max(0,Math.min(state.spine.length-1,pos?.chapter??0)),pos?.fraction||0,{location:pos?.location});if(token!==state.loadToken)return;if(state.chapter<0)throw new Error("No readable chapter could be displayed");renderLibrary(true);if(window.innerWidth<=950)setRail(false);
  // Updating last-opened time and upgrading old records is maintenance work.
  // It cannot delay the first readable frame; an in-flight stale book must not
@@ -748,9 +748,9 @@ function annotateFolioSpecialElements(root){
 // The promise stays in preparePromises for compatibility; the associated
 // speculative context can be adopted synchronously by an explicit request.
 const folioNeighborContexts=new WeakMap();
-async function renderContent(path,chapterToken,returnPrepared=false,speculation=null){
+async function renderContent(path,chapterToken,returnPrepared=false,speculation=null,sliceHash=''){
  folioActiveContentBuilds++;
- try{return await folioBuildChapterContent(path,chapterToken,returnPrepared,speculation)}
+ try{return await folioBuildChapterContent(path,chapterToken,returnPrepared,speculation,sliceHash)}
  catch(error){
   if(speculation&&speculation.generation!==chapterPrefetch.version&&
      speculation.adoptedToken!==state.renderToken)return null;
@@ -758,7 +758,7 @@ async function renderContent(path,chapterToken,returnPrepared=false,speculation=
  }
  finally{folioActiveContentBuilds--;if(!folioActiveContentBuilds)folioEnsureAssetSweep()}
 }
-async function folioBuildChapterContent(path,chapterToken,returnPrepared=false,speculation=null){
+async function folioBuildChapterContent(path,chapterToken,returnPrepared=false,speculation=null,sliceHash=''){
  // Capture the session before awaiting a neighbor. A new book can use the
  // same chapter path or even reuse the same hot ZIP object.
  const sourceZip=state.zip,sourceLoadToken=state.loadToken;
@@ -773,10 +773,20 @@ async function folioBuildChapterContent(path,chapterToken,returnPrepared=false,s
   return valid;
  };
  if(!sourceZip||!current())return null;
- const cached=state.chapterCache.get(path);
- if(cached){state.chapterCache.delete(path);state.chapterCache.set(path,cached);return chapterToken===null?null:(returnPrepared?cached:makeChapterDocument(cached))}
+ // For large detached glossaries/notes (e.g. a 2+ MB all-in-one glossary),
+ // slice only the chapter section containing sliceHash so jumping is instant.
+ let cacheKey=path,slicedHTML='';
+ if(sliceHash&&typeof folioExtractGlossarySectionHTML==='function'&&typeof folioNoteSourceCache!=='undefined'){
+  const warmSrc=folioNoteSourceCache.get(path);
+  if(typeof warmSrc==='string'){
+   const sliced=folioExtractGlossarySectionHTML(warmSrc,sliceHash);
+   if(sliced){cacheKey=path+'#slice:'+sliced.sliceKey;slicedHTML=sliced.html;}
+  }
+ }
+ const cached=state.chapterCache.get(cacheKey);
+ if(cached){state.chapterCache.delete(cacheKey);state.chapterCache.set(cacheKey,cached);return chapterToken===null?null:(returnPrepared?cached:makeChapterDocument(cached))}
  // Reuse low-priority background preparation when the user turns the page.
- const preparing=state.preparePromises.get(path);
+ const preparing=state.preparePromises.get(cacheKey);
  if(preparing){
   // A chapter requested by the reader is no longer speculative.
   if(chapterToken!==null){
@@ -790,14 +800,28 @@ async function folioBuildChapterContent(path,chapterToken,returnPrepared=false,s
    if(chapterToken===null)throw e;
   }
   if(!current())return null;
-  const prepared=state.chapterCache.get(path);
-  if(prepared){state.chapterCache.delete(path);state.chapterCache.set(path,prepared);return chapterToken===null?null:(returnPrepared?prepared:makeChapterDocument(prepared))}
+  const prepared=state.chapterCache.get(cacheKey);
+  if(prepared){state.chapterCache.delete(cacheKey);state.chapterCache.set(cacheKey,prepared);return chapterToken===null?null:(returnPrepared?prepared:makeChapterDocument(prepared))}
  }
  const priority=chapterToken===null?'background':'foreground';
  const file=zipFile(sourceZip,path);if(!file)throw new Error(`Missing chapter: ${path}`);
- const xhtml=await folioWithZipSlot(sourceZip,()=>file.async('string'),priority,'chapter:'+path,current);
- // Do not parse a large, obsolete XHTML tree or schedule its resource jobs.
- if(!current())return null;
+ let xhtml=slicedHTML;
+ if(!xhtml){
+  const raw=sliceHash&&typeof folioLoadNoteSource==='function'
+   ?await folioLoadNoteSource(path,priority)
+   :await folioWithZipSlot(sourceZip,()=>file.async('string'),priority,'chapter:'+path,current);
+  // Do not parse a large, obsolete XHTML tree or schedule its resource jobs.
+  if(!current()||typeof raw!=='string')return null;
+  if(sliceHash&&typeof folioExtractGlossarySectionHTML==='function'){
+   const sliced=folioExtractGlossarySectionHTML(raw,sliceHash);
+   if(sliced){
+    cacheKey=path+'#slice:'+sliced.sliceKey;
+    const hit=state.chapterCache.get(cacheKey);
+    if(hit){state.chapterCache.delete(cacheKey);state.chapterCache.set(cacheKey,hit);return chapterToken===null?null:(returnPrepared?hit:makeChapterDocument(hit))}
+    xhtml=sliced.html;
+   }else xhtml=raw;
+  }else xhtml=raw;
+ }
   // Resolve SVG spine media types from the manifest index prepared once per book.
   // A 5,000-item illustrated EPUB must not rebuild its manifest array for
   // every chapter/neighbor prefetch. Auxiliary SVG spine paths also work.
@@ -1034,10 +1058,10 @@ async function folioBuildChapterContent(path,chapterToken,returnPrepared=false,s
      size+folioPreparedChapterBytes(active)>FOLIO_CHAPTER_CACHE_MAX_BYTES)return null;
   if(active){state.chapterCache.delete(activePath);state.chapterCache.set(activePath,active)}
  }
- state.chapterCache.delete(path);state.chapterCache.set(path,prepared);
- folioTrimChapterCache(path);
+ state.chapterCache.delete(cacheKey);state.chapterCache.set(cacheKey,prepared);
+ folioTrimChapterCache(cacheKey);
  if(speculation&&speculation.adoptedToken!==state.renderToken&&!fixedLayout&&
-    current()&&state.chapterCache.get(path)===prepared)folioWarmNextChapterText(path,body,lang);
+    current()&&state.chapterCache.get(cacheKey)===prepared)folioWarmNextChapterText(path,body,lang);
  // Background preparation only needs the sanitized, asset-resolved chapter
  // in chapterCache. Avoid assembling a full srcdoc string that would be
  // thrown away: the foreground request produces it from the same cache.

@@ -135,7 +135,7 @@ async function applyFolioReadingBackup(parsed){
  $('librarySort').value=FOLIO_SORT_CHOICES.includes(state.settings.librarySort)?state.settings.librarySort:'recent';
  $('libraryStatus').value=FOLIO_STATUS_CHOICES.includes(state.settings.libraryStatus)?state.settings.libraryStatus:'all';
  $('libraryView').value=state.settings.libraryView==='list'?'list':'grid';
- for(const id of ['enFont','zhFont','forceBookFonts','qualityWrap','fontSize','lineHeight','paragraphSpace','pageWidth','zhVoice','enVoice','autoAdvance','autoScroll','speechFocus','quickVoice']){
+ for(const id of ['enFont','zhFont','forceBookFonts','qualityWrap','fontSize','lineHeight','paragraphSpace','pageWidth','zhVoice','enVoice','autoAdvance','autoScroll','dictBrowserAudio','speechFocus','quickVoice']){
   const el=$(id);if(el.type==='checkbox')el.checked=!!state.settings[id];else el.value=state.settings[id];
  }
  $('quickRate').value=state.settings.rate;

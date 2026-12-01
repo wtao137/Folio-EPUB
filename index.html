@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Folio, a fast offline-capable EPUB reader with Knuth–Plass typesetting and natural read aloud.">
-<meta name="folio-version" content="v97.3-folio-wordwise">
+<meta name="folio-version" content="v97.4-folio-snappy">
 <title>Folio · EPUB Reader</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#f6f4ee">
@@ -16,6 +16,7 @@
 <style>html,body{height:100%;margin:0;background:#f6f4ee;color:#222d27}[hidden]{display:none!important}</style>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://api.dictionaryapi.dev" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
 <link rel="stylesheet" href="./css/tokens.css">
 <link rel="stylesheet" href="./css/base.css">
@@ -458,6 +459,7 @@
       <span class="folio-select-wrap"><select class="select" id="enVoice"><option value="">System default</option></select></span>
       <div class="switch-row" style="margin-top:10px"><label for="autoAdvance">Continue into next chapter</label><input type="checkbox" id="autoAdvance" checked></div>
       <div class="switch-row"><label for="autoScroll">Follow across pages</label><input type="checkbox" id="autoScroll" checked></div>
+      <div class="switch-row"><label for="dictBrowserAudio">Use browser voice for dictionary</label><input type="checkbox" id="dictBrowserAudio" checked></div>
       <label class="setting-label" style="margin-top:12px" for="speechFocus">Reading focus</label>
       <span class="folio-select-wrap"><select class="select" id="speechFocus"><option value="word-line">Word and line</option><option value="word">Word only</option><option value="line">Line only</option><option value="off">Off</option></select></span>
       <button class="secondary-action" id="openDock"><svg class="icon sm"><use href="#i-headphones"/></svg> Show read-aloud bar</button>
@@ -531,16 +533,7 @@
   <div id="wordAudioInfo" class="word-audio-info" aria-live="polite"></div>
   <div class="word-links">
    <button type="button" id="wordReadHere" class="word-read-here" title="Start read aloud from this passage" hidden><svg class="icon sm" aria-hidden="true"><use href="#i-play"/></svg> Read from here</button>
-   <a id="wordVocabLink" href="https://www.vocabulary.com/dictionary/" target="_blank" rel="noopener noreferrer">Vocabulary.com ↗</a>
-   <a id="wordICibaLink" href="https://3325.cn/" target="_blank" rel="noopener noreferrer">3325 词典 ↗</a>
    <button type="button" id="wordBookNoteJump" class="enhanced-toggle" hidden>Glossary ↗</button>
-   <button type="button" id="wordEnhancedToggle" class="enhanced-toggle" aria-expanded="false" aria-controls="wordEnhancedPanel">UAPI key</button>
-  </div>
-  <div id="wordEnhancedPanel" class="word-enhanced-panel" hidden>
-   <div class="enhanced-title">UAPI dictionary</div>
-   <div class="enhanced-help">Session-only personal key. <a href="https://uapis.cn/en/docs/api-reference/get-dictionary-lookup" target="_blank" rel="noopener noreferrer">Docs ↗</a></div>
-   <div class="enhanced-field"><input type="password" id="wordUapiKey" aria-label="UAPI key" autocomplete="off" spellcheck="false" placeholder="Paste API key"><button type="button" id="wordUapiSave">Save</button><button type="button" id="wordUapiClear">Clear</button></div>
-   <div id="wordUapiStatus" class="enhanced-status" aria-live="polite"></div>
   </div>
  </aside>
 
