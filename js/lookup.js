@@ -91,20 +91,34 @@ function folioWordRangeHit(text,offset,makeRange,x,y){
 function findClickedWord(event){
  const doc=$('readerFrame').contentDocument;
  if(!folioWordClickAllowed(event,doc))return null;
+ // Bare <ruby> (without a link): map click on <ruby>/<rb>/<rt> to its English base word.
+ const ruby=event.target?.closest?.('ruby');
+ if(ruby&&!ruby.closest('a,code,pre,script,style,[hidden]')){
+  const rb=ruby.querySelector('rb')||ruby;
+  const base=(typeof folioLinkBaseText==='function'?folioLinkBaseText(ruby):rb.textContent.trim()).replace(/\u2019/g,"'");
+  if(/^[A-Za-z][A-Za-z'-]{0,63}$/.test(base)){
+   const rect=rb.getBoundingClientRect();
+   const firstText=typeof docFirstBaseTextNode==='function'?docFirstBaseTextNode(rb):null;
+   if(rect&&rect.width>0&&rect.height>0)return {word:base,rect,sourceEl:typeof clickedSpeechBlock==='function'?clickedSpeechBlock(ruby):null,sourceNode:firstText,sourceOffset:0};
+  }
+ }
  const point=doc.caretPositionFromPoint?.(event.clientX,event.clientY)||doc.caretRangeFromPoint?.(event.clientX,event.clientY);
  if(!point)return null;
  const node=point.offsetNode||point.startContainer,offset=point.offset??point.startOffset;
  if(!node||node.nodeType!==3||!node.parentElement?.closest('body')||node.parentElement.closest('a,code,pre,rt,rp,script,style,[hidden]'))return null;
+ const speechEl=typeof clickedSpeechBlock==='function'?clickedSpeechBlock(node.parentElement):null;
  // Generated quality lines can split a word between text nodes. Reconstruct
  // its range across the composed paragraph, but never join across links,
  // ruby, code, or other interactive/semantic elements.
  const block=node.parentElement.closest('[data-folio-kp]');
- if(block&&!block.querySelector('a,code,pre,rt,rp,script,style,[hidden],math,svg,[contenteditable]')){
+ if(block&&!block.querySelector('a,code,pre,ruby,rt,rp,script,style,[hidden],math,svg,[contenteditable]')){
   const prefix=doc.createRange();prefix.selectNodeContents(block);prefix.setEnd(node,offset);
   const point=at=>{const walker=doc.createTreeWalker(block,4);let n,last=null;while(n=walker.nextNode()){if(!n.length)continue;last=n;if(at<n.length)return [n,at];at-=n.length;}return last&&at===0?[last,last.length]:null;};
-  return folioWordRangeHit(block.textContent,prefix.toString().length,(start,end)=>{const x=point(start),y=point(end);if(!x||!y)return null;const r=doc.createRange();r.setStart(...x);r.setEnd(...y);return r;},event.clientX,event.clientY);
+  const hit=folioWordRangeHit(block.textContent,prefix.toString().length,(start,end)=>{const x=point(start),y=point(end);if(!x||!y)return null;const r=doc.createRange();r.setStart(...x);r.setEnd(...y);return r;},event.clientX,event.clientY);
+  return hit?{...hit,sourceEl:speechEl,sourceNode:node,sourceOffset:offset}:null;
  }
- return folioWordRangeHit(node.nodeValue||'',offset,(start,end)=>{const r=doc.createRange();r.setStart(node,start);r.setEnd(node,end);return r;},event.clientX,event.clientY);
+ const hit=folioWordRangeHit(node.nodeValue||'',offset,(start,end)=>{const r=doc.createRange();r.setStart(node,start);r.setEnd(node,end);return r;},event.clientX,event.clientY);
+ return hit?{...hit,sourceEl:speechEl,sourceNode:node,sourceOffset:offset}:null;
 }
 // Fixed-position popups use layout-viewport coordinates, while the mobile
 // on-screen keyboard and pinch zoom shrink/offset the *visual* viewport.
@@ -162,9 +176,13 @@ window.addEventListener('resize',folioClampWordCard,{passive:true});
 window.visualViewport?.addEventListener('resize',folioClampWordCard,{passive:true});
 window.visualViewport?.addEventListener('scroll',folioClampWordCard,{passive:true});
 function hideWordCard(){
- wordLookup.trialOwner=null;wordLookup.id++;wordLookup.word='';wordLookup.surface='';wordLookup.loading=false;
+ wordLookup.trialOwner=null;wordLookup.source=null;wordLookup.bookNoteAnchor=null;wordLookup.id++;wordLookup.word='';wordLookup.surface='';wordLookup.loading=false;
  wordLookup.request?.abort?.();wordLookup.request=null;
- stopDictionaryAudio();folioSetEnhancedSettings(false);const card=$('folioWordCard');card.hidden=true;
+ stopDictionaryAudio();folioSetEnhancedSettings(false);
+ const bookNote=$('wordBookNoteSection');if(bookNote){bookNote.hidden=true;bookNote.replaceChildren();}
+ if($('wordReadHere'))$('wordReadHere').hidden=true;
+ if($('wordBookNoteJump'))$('wordBookNoteJump').hidden=true;
+ const card=$('folioWordCard');card.hidden=true;
  card.style.removeProperty('visibility');card.style.removeProperty('left');card.style.removeProperty('top');card.style.removeProperty('max-height');card.style.removeProperty('max-width');delete card.dataset.compact;
 }
 function handleWordClick(event){
@@ -173,7 +191,7 @@ function handleWordClick(event){
  if(!hit){if(!$('folioWordCard').hidden)hideWordCard();return}
  if(!hit.word||!state.book)return;
  // Do not start speech, select text, or change the page.
- showWordLookup(hit.word,hit.rect);
+ showWordLookup(hit.word,hit.rect,$('readerFrame'),{sourceEl:hit.sourceEl,sourceNode:hit.sourceNode,sourceOffset:hit.sourceOffset});
 }
 // Folio uses direct HTTPS dictionary APIs from the browser only.
 // Third-party sources require network access and may enforce CORS policies;
@@ -404,14 +422,28 @@ function renderWordLookup(){
  $('wordUK').title=entry.ukAudio?'Recorded UK pronunciation · '+(entry.audioSource||entry.enSource||'dictionary'):'UK pronunciation using your browser voice';
 }
 function hasWordResult(){const d=wordLookup.data||{};return !!((d.en||[]).length||(d.zh||[]).length)}
-function showWordLookup(word,rect,sourceFrame=$('readerFrame')){
+function showWordLookup(word,rect,sourceFrame=$('readerFrame'),opts={}){
+ if(typeof folioHideSelectionBar==='function')folioHideSelectionBar();
  const clean=word.toLowerCase(),candidates=wordCandidates(clean);wordLookup.id++;const id=wordLookup.id;
  wordLookup.request?.abort?.();wordLookup.request=new AbortController();
  wordLookup.surface=clean;wordLookup.word=clean;wordLookup.data={en:[],zh:[]};wordLookup.candidates=candidates;wordLookup.loading=true;
+ wordLookup.source=opts?.sourceEl?{el:opts.sourceEl,node:opts.sourceNode||null,offset:opts.sourceOffset||0}:null;
+ wordLookup.bookNoteAnchor=opts?.bookNoteAnchor||null;
  stopDictionaryAudio();
  folioSetEnhancedSettings(false);$('wordChineseJump').hidden=true;
+ const readBtn=$('wordReadHere');if(readBtn)readBtn.hidden=!(wordLookup.source?.el&&!folioVirtualTrial);
+ const jumpBtn=$('wordBookNoteJump');if(jumpBtn)jumpBtn.hidden=!wordLookup.bookNoteAnchor;
+ const bookNote=$('wordBookNoteSection');if(bookNote){bookNote.hidden=true;bookNote.replaceChildren();}
  $('wordTitle').textContent=word;$('wordUSIPA').textContent='';$('wordUKIPA').textContent='';$('wordAudioInfo').textContent='';
  $('wordEnglishSection').innerHTML='';$('wordChineseSection').innerHTML='';$('wordDetail').scrollTop=0;
+ if(opts?.bookNoteAnchor&&typeof folioResolveWordLinkNote==='function'){
+  void folioResolveWordLinkNote(opts.bookNoteAnchor).then(resolved=>{
+   if(!resolved||id!==wordLookup.id||$('folioWordCard').hidden||!bookNote)return;
+   const h=document.createElement('h4');h.textContent='In this book';
+   bookNote.replaceChildren(h,...resolved.content.childNodes);
+   bookNote.hidden=false;
+  }).catch(()=>{});
+ }
  const key=uapiKey(),cacheName=clean+'|'+(key?'enhanced':'basic'),cached=folioGetCachedWord(cacheName);
  if(cached)Object.assign(wordLookup,{word:cached.word,data:cached.data,loading:false});
  const card=$('folioWordCard');card.style.visibility='hidden';card.hidden=false;card.scrollTop=0;
@@ -516,6 +548,18 @@ function playDictionaryAudio(accent){
 $('wordClose').addEventListener('click',hideWordCard);
 $('wordUS').addEventListener('click',()=>playDictionaryAudio('us'));
 $('wordUK').addEventListener('click',()=>playDictionaryAudio('uk'));
+$('wordReadHere')?.addEventListener('click',()=>{
+ const src=wordLookup.source;if(!src?.el)return;
+ hideWordCard();
+ startSpeech(src.el,src.node?{node:src.node,offset:src.offset}:null);
+});
+$('wordBookNoteJump')?.addEventListener('click',()=>{
+ const a=wordLookup.bookNoteAnchor;if(!a?.isConnected)return;
+ const path=state.spine[state.chapter]?.path;
+ const ref=splitRef(path,a.getAttribute('data-book-href'));
+ hideWordCard();
+ if(!ref.external&&ref.hash)navigateToNoteLocation(ref.path,ref.hash,a);
+});
 document.addEventListener('pointerdown',event=>{if(!$('folioWordCard').hidden&&!$('folioWordCard').contains(event.target)&&!$('readerFrame').contains(event.target))hideWordCard()});
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('folioWordCard').hidden){event.stopPropagation();hideWordCard()}});
 

@@ -736,7 +736,7 @@ function setReadMode(enabled){
 }
 
 function clickedSpeechBlock(target){
- if(!target?.closest||target.closest('a,button,input,textarea,select,label,code,pre,svg,math'))return null;
+ if(!target?.closest||target.closest('a:not([data-folio-word-ref]),button,input,textarea,select,label,code,pre,svg,math'))return null;
  const el=target.closest('p,h1,h2,h3,h4,h5,h6,li,blockquote,dt,dd,figcaption');
  if(!el||!el.closest('body')||el.closest('[hidden],[aria-hidden="true"]'))return null;
  // A visible, eligible leaf is guaranteed to be in getSpeechBlocks().
@@ -994,14 +994,48 @@ function folioSkipSpeechPassage(direction){
  if(playing)speakNext(state.tts.token);
  else updateTTSUI(folioVirtualTrial?.speechActive?`Text block ${state.tts.segments[state.tts.index].block+1} / ${folioVirtualTrial.blocks.length} · paused`:`Passage ${state.tts.index+1} / ${state.tts.segments.length} · paused`);
 }
-function startSpeech(origin=null){
+function folioSpeechPointFromSelection(doc){
+ const sel=doc?.getSelection?.();
+ if(!sel||sel.isCollapsed||!sel.rangeCount||!sel.toString().trim())return null;
+ const range=sel.getRangeAt(0),container=range.startContainer;
+ const el=clickedSpeechBlock(container.nodeType===3?container.parentElement:container);
+ if(!el)return null;
+ return {el,node:container.nodeType===3?container:null,offset:container.nodeType===3?range.startOffset:0};
+}
+function folioSpeechSegmentIndexForPoint(segments,origin,point){
+ if(!origin)return -1;
+ const firstIdx=segments.findIndex(item=>item.el===origin);
+ if(firstIdx<0||!point?.node)return firstIdx;
+ const map=segments[firstIdx].map;
+ let charPos=-1;
+ for(const r of map.runs||[]){
+  if(r.node===point.node){
+   const len=r.end-r.start;
+   if(point.offset>=r.offset&&point.offset<=r.offset+len){charPos=r.start+(point.offset-r.offset);break;}
+   if(charPos<0)charPos=r.start;
+  }
+ }
+ if(charPos<0)return firstIdx;
+ for(let i=firstIdx;i<segments.length&&segments[i].el===origin;i++){
+  if(charPos>=segments[i].start&&charPos<=segments[i].end)return i;
+ }
+ return firstIdx;
+}
+function startSpeech(origin=null,point=null){
  if(folioChapterRequestPending()){notify('Wait for the current chapter to finish loading');return;}
  if(folioVirtualTrial){folioTrialStartSpeech(folioVirtualTrial);return;}
  if(!state.book){notify('Open a book first');return}
  if(!state.synth){notify('Your browser does not expose text-to-speech');return}
+ const doc=$('readerFrame').contentDocument;
+ if(!origin){
+  const selPoint=folioSpeechPointFromSelection(doc);
+  if(selPoint){origin=selPoint.el;point=selPoint;}
+ }
+ if(typeof folioHideSelectionBar==='function')folioHideSelectionBar();
+ try{doc?.getSelection?.()?.removeAllRanges?.();}catch{}
  stopSpeech();
  const wasHidden=$('ttsDock').hidden,chapterToken=state.renderToken,token=state.tts.token;
- const doc=$('readerFrame').contentDocument,fraction=pageFraction();
+ const fraction=pageFraction();
  const prevHeight=$('readingShell')?.clientHeight||0;
  state.tts.mode='playing';state.tts.chapterTransitioning=true;
  showDock();updateTTSUI('Preparing narration…');
@@ -1019,7 +1053,7 @@ function startSpeech(origin=null){
     stopSpeech();if(wasHidden){folioSetTTSPrefsOpen(false);$('ttsDock').hidden=true;setReadMode(false);if(heightChanged)schedulePagination(fraction,chapterToken);}
     notify('No readable text found in this chapter');return;
    }
-   const clickedIndex=origin?state.tts.segments.findIndex(item=>item.el===origin):-1;
+   const clickedIndex=origin?folioSpeechSegmentIndexForPoint(state.tts.segments,origin,point):-1;
    const startIndex=clickedIndex>=0?clickedIndex:chooseVisibleSpeechIndex(state.tts.segments);
    state.tts.index=startIndex;state.tts.chapterTransitioning=false;
    if(clickedIndex>=0)selectSpeechOrigin(origin);

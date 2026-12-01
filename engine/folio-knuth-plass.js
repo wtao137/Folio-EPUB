@@ -126,6 +126,7 @@
  const ATOM='\uFFFC'; // One native MathML box.
  const CODE_ATOM='\uFFF8'; // Inline code/keyboard/samp is an indivisible native-styled box.
  const NOTE_ATOM='\uFFF9'; // One intact superscript noteref, attached to its preceding word.
+ const RUBY_ATOM='\uFFFA'; // One intact <ruby> or inline Word Wise glossed word box.
  const MIXED_CJK_RATIOS=[.15,.3,.45,.6,.75,.9,1];
  const MAX_PARAGRAPH = 2500, MAX_TOKENS = 2100, MAX_PARAGRAPHS = 800, MAX_CJK_SPACERS = 850;
  // Keep at most three previously validated line compositions per paragraph.
@@ -414,7 +415,7 @@
  // Cache only character classes, not paragraph content. The narrow BMP
  // admission rule means each input unit has one deterministic class. Zero
  // is the uninitialized sentinel; all values are independent of fonts.
- const simpleClassCodes=new Uint8Array(65536),simpleClasses=['','western','space','cjk','math','code','note'];
+ const simpleClassCodes=new Uint8Array(65536),simpleClasses=['','western','space','cjk','math','code','note','ruby'];
  const HAS_SEGMENTER = typeof Intl !== 'undefined' && !!Intl.Segmenter;
  const graphemeSegmenter = HAS_SEGMENTER ? new Intl.Segmenter('und',{granularity:'grapheme'}) : null;
  const own = (item,prop) => Object.prototype.hasOwnProperty.call(item,prop);
@@ -458,7 +459,7 @@
   }
   return autoLatinBase(ch);
  }
- const cls = (str)=> str===ATOM ? 'math' : str===CODE_ATOM ? 'code' : str===NOTE_ATOM ? 'note' : WS.test(str) ? 'space' : isCJK(str) ? 'cjk' : 'western';
+ const cls = (str)=> str===ATOM ? 'math' : str===CODE_ATOM ? 'code' : str===NOTE_ATOM ? 'note' : str===RUBY_ATOM ? 'ruby' : WS.test(str) ? 'space' : isCJK(str) ? 'cjk' : 'western';
  function graphemes(text){
   // ASCII-only paragraphs are common in English EPUBs. Running Intl.Segmenter
   // over every one-byte character is unnecessary; ASCII has no multi-codepoint
@@ -514,7 +515,7 @@
     if(prev && kind==='western' && prev.kind==='western' && prev.text.endsWith('-') && part!=='-'){
      out.push({text:part,start:i,end:i+1,kind,width:0,stretch:0,shrink:0,afterStretch:0,afterShrink:0});continue;
     }
-    if(prev && kind!=='cjk' && kind!=='math' && prev.kind===kind && part!=='-'){
+    if(prev && (kind==='western'||kind==='space') && prev.kind===kind && part!=='-'){
      prev.text+=part;prev.end=i+1;
     }else out.push({text:part,start:i,end:i+1,kind,width:0,stretch:0,shrink:0,afterStretch:0,afterShrink:0});
    }
@@ -528,7 +529,7 @@
    // Preserve line opportunities at hyphens; old tokenizer swallowed every
    // hyphen into a single unbreakable Western run.
    if(prev && kind==='western' && prev.kind==='western' && /[-‐‑–]$/u.test(prev.text) && unit.part!=='-' ) {out.push({text:unit.part,start:unit.start,end:unit.end,kind,width:0,stretch:0,shrink:0,afterStretch:0,afterShrink:0});continue;}
-   if(prev && kind!=='cjk' && kind!=='math' && prev.kind===kind && !(/[-‐‑–]$/u.test(unit.part))){
+   if(prev && (kind==='western'||kind==='space') && prev.kind===kind && !(/[-‐‑–]$/u.test(unit.part))){
     prev.text+=unit.part;prev.end=unit.end;
    }else out.push({text:unit.part,start:unit.start,end:unit.end,kind,width:0,stretch:0,shrink:0,afterStretch:0,afterShrink:0});
   }
@@ -625,6 +626,11 @@
   // MathML is an atomic inline box, positioned and shaped by Chromium.
   // Never detach a following punctuation mark or start a new line after a
   // short Latin prefix such as E= when an equation is attached to it.
+  if(/[-‐‑–]$/u.test(x)&&b.kind==='ruby')return {penalty:65,flagged:true,kind:'hyphen'};
+  if(a.kind==='ruby'||b.kind==='ruby'){
+   if(a.kind==='cjk'||b.kind==='cjk'||(a.kind==='ruby'&&b.kind==='ruby'))return {penalty:20,flagged:false,kind:'atom'};
+   return {penalty:180,flagged:false,kind:'atom'};
+  }
   if(a.kind==='math'||b.kind==='math'||a.kind==='code'||b.kind==='code'){
    if(a.kind==='cjk'||b.kind==='cjk')return {penalty:30,flagged:false,kind:'atom'};
    return {penalty:180,flagged:false,kind:'atom'};
@@ -1429,23 +1435,24 @@
   if(text.length<minimum||text.length>MAX_PARAGRAPH||/[\u2028\u2029]/u.test(text)||
      /\p{Script=Arabic}|\p{Script=Hebrew}|[\u202a-\u202e\u2066-\u2069]/u.test(text))return false;
   const textOnly=p.childElementCount===0;
-  if(p.hasAttribute('data-folio-kp')||(!textOnly && p.querySelector('img,svg:not(math svg),ruby,rt,rp,br,wbr,hr,button,input,textarea,select,figure,table,pre,[id]:not(a[data-folio-note-ref]),[contenteditable],iframe')))return false;
+  if(p.hasAttribute('data-folio-kp')||(!textOnly && p.querySelector('img,svg:not(math svg),br,wbr,hr,button,input,textarea,select,figure,table,pre,[id]:not(a[data-folio-note-ref]),[contenteditable],iframe')))return false;
   if(!textOnly && p.querySelector('math[display="block"],math[id],math [id],math maction,math annotation-xml,.math-display,.displaymath,.equation,.katex-display,.MathJax_Display,mjx-container'))return false;
   if(!textOnly && p.querySelector('[style*="float"],[style*="position"],[style*="display"],[style*="white-space"]'))return false;
   // Only the deepest prose block is reflowed. In particular, a list's own
   // marker and nested list semantics remain entirely browser-controlled.
   if(!textOnly && tag!=='p' && p.querySelector('p,li,dd,blockquote,figcaption,ol,ul,dl,div,section'))return false;
-  if(p.childElementCount>45)return false;
+  if(p.childElementCount>72)return false;
   // These live CSSOM objects are only used by the immediately following
   // synchronous preparation call, never put in a document cache or idle job.
   const inlineStyles=textOnly?null:new Map();
   for(const el of textOnly?[]:p.querySelectorAll('*')){
-   if(el.closest('math') || (el.matches('sup,sub')&&el.closest('a[data-folio-note-ref]')))continue;
-   if(!el.matches('a,em,i,strong,b,small,span,cite,abbr,dfn,q,u,s,mark,time,font,var,code,kbd,samp'))return false;
+   if(el.closest('math') || (el.localName!=='ruby'&&el.closest('ruby')) || (el.matches('sup,sub')&&el.closest('a[data-folio-note-ref]')))continue;
+   if(!el.matches('a,em,i,strong,b,small,span,cite,abbr,dfn,q,u,s,mark,time,font,var,code,kbd,samp,ruby'))return false;
    const inlineStyle=win.getComputedStyle(el);
    inlineStyles.set(el,inlineStyle);
    if(clipsPaint(inlineStyle))return false;
    if(el.matches('code,kbd,samp') && (el.querySelector('math,svg,img,br') || inlineStyle.display!=='inline'))return false;
+   if(el.localName==='ruby' && el.querySelector('math,svg,img,br,table,div,p'))return false;
   }
   const cs=win.getComputedStyle(p);
   if(cs.display==='none'||cs.visibility==='hidden'||cs.direction!=='ltr'||cs.writingMode!=='horizontal-tb'||cs.whiteSpace!=='normal'||cs.float!=='none'||cs.position==='absolute'||cs.position==='fixed')return false;
@@ -1506,8 +1513,9 @@
   const runs=[];let all='',unsupported=false;
   const styleMemo=new WeakMap();
   const append=(node,type)=>{
-   const target=(type==='math'||type==='note'||type==='code')?node:node.parentElement;
-   const content=type==='math'?ATOM:type==='note'?NOTE_ATOM:type==='code'?CODE_ATOM:node.nodeValue;
+   const isAtom=type==='math'||type==='note'||type==='code'||type==='ruby';
+   const target=isAtom?node:node.parentElement;
+   const content=type==='math'?ATOM:type==='note'?NOTE_ATOM:type==='code'?CODE_ATOM:type==='ruby'?RUBY_ATOM:node.nodeValue;
    if(!content)return;
    let style=styleMemo.get(target);
    if(!style){
@@ -1519,6 +1527,13 @@
     styleMemo.set(target,style);
    }
    if(type==='text'&&!style.supported){unsupported=true;return;}
+   let atomWidth=0;
+   if(isAtom){
+    const rect=node.getBoundingClientRect();
+    atomWidth=rect.width;
+    // A ruby phrase that wrapped onto multiple lines in native layout must yield to browser layout.
+    if(type==='ruby'&&(!Number.isFinite(atomWidth)||atomWidth<1||rect.height>(style.fontSize||20)*3.8)){unsupported=true;return;}
+   }
    const start=all.length;all+=content;
    const previous=runs[runs.length-1];
    // Adjacent text siblings under one parent are one shaping context in
@@ -1528,7 +1543,7 @@
     previous.node.nextSibling===node&&previous.node.parentElement===target;
    runs.push({node,type,start,end:all.length,font:style.font,fontSize:style.fontSize,joinPrevious,
     letterSpacing:style.letterSpacing,wordSpacing:style.wordSpacing,
-    kerning:style.kerning,display:style.display,width:(type==='math'||type==='note'||type==='code')?node.getBoundingClientRect().width:0});
+    kerning:style.kerning,display:style.display,width:atomWidth});
   };
   const visit=(element)=>{
    for(const child of element.childNodes){
@@ -1536,7 +1551,8 @@
     if(child.nodeType===3)append(child,'text');
     else if(child.nodeType===1){
      if(child.localName==='math')append(child,'math');
-     else if(child.localName==='a'&&child.hasAttribute('data-folio-note-ref'))append(child,'note');
+     else if(child.localName==='ruby')append(child,'ruby');
+     else if(child.localName==='a'&&child.hasAttribute('data-folio-note-ref'))append(child,child.hasAttribute('data-folio-word-ref')||child.querySelector('ruby')?'ruby':'note');
      else if(['code','kbd','samp'].includes(child.localName))append(child,'code');
      else visit(child);
     }
@@ -1650,7 +1666,7 @@
    while(at<end&&idx<runs.length){
     const r=runs[idx];let until=Math.min(end,r.end);
     if(until>at){
-     if(r.type==='math'||r.type==='note'||r.type==='code')width+=r.width;
+     if(r.type==='math'||r.type==='note'||r.type==='code'||r.type==='ruby')width+=r.width;
      else{
       let segment=r.node.nodeValue.slice(Math.max(0,at-r.start),until-r.start);
       // Do not insert artificial shaping/letter-spacing breaks merely
@@ -1986,7 +2002,7 @@
     }
     target=copyStack.at(-1)||fragment;
    }
-   if(run.type==='math'||run.type==='note'||run.type==='code'){
+   if(run.type==='math'||run.type==='note'||run.type==='code'||run.type==='ruby'){
     target.appendChild(run.node.cloneNode(true));
     continue;
    }
@@ -2469,7 +2485,7 @@
   const {text,runs,tokens:measuredTokens,geometry}=prepared;
   let hasInlineMath=false;
   for(const r of runs){
-   if(r.type!=='math'&&r.type!=='code')continue;
+   if(r.type!=='math'&&r.type!=='code'&&r.type!=='ruby')continue;
    hasInlineMath=true;
    if(!Number.isFinite(r.width)||r.width<1||r.width>width*.88||r.display?.includes('block'))return null;
   }

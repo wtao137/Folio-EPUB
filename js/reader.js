@@ -17,7 +17,7 @@ async function renderChapter(index,fraction=0,opts={}){
  folioCancelScheduledPagination();
  folioCancelCodeFocusJob();
  folioCloseProgressNavigator();
- closePageJump(false);closeIllustration(false);closeTablePreview(false);hideNotePopup();
+ closePageJump(false);closeIllustration(false);closeTablePreview(false);hideNotePopup();folioHideSelectionBar();
  // Stop scheduling superseded speculative work before the requested load.
  // Any existing promise for this chapter is still reused by renderContent.
  cancelNeighborPreparation();
@@ -202,6 +202,15 @@ async function renderChapter(index,fraction=0,opts={}){
 
  setReadMode(!$('ttsDock').hidden);
  initNoteReferences(doc,entry.path);
+ doc.addEventListener('click',event=>{
+  if(!event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||event.button!==0||folioVirtualTrial)return;
+  const block=clickedSpeechBlock(event.target);
+  if(!block)return;
+  event.preventDefault();event.stopImmediatePropagation();
+  const pt=doc.caretPositionFromPoint?.(event.clientX,event.clientY)||doc.caretRangeFromPoint?.(event.clientX,event.clientY);
+  const node=pt?.offsetNode||pt?.startContainer||null,offset=pt?.offset??pt?.startOffset??0;
+  startSpeech(block,node?.nodeType===3?{node,offset}:null);
+ },{capture:true});
  doc.addEventListener('click',handleNoteClick,{capture:true});
  doc.addEventListener('pointerover',handleNotePointerOver);
  doc.addEventListener('pointerout',handleNotePointerOut);
@@ -211,11 +220,15 @@ async function renderChapter(index,fraction=0,opts={}){
  doc.addEventListener('click',handleWordClick);
  doc.addEventListener('click',handleIllustrationClick);
  doc.addEventListener('click',handleTablePreviewClick);
+ doc.addEventListener('selectionchange',scheduleFolioSelectionBar);
+ doc.addEventListener('pointerup',scheduleFolioSelectionBar,{passive:true});
+ doc.addEventListener('keyup',scheduleFolioSelectionBar,{passive:true});
  doc.addEventListener('wheel',handleReaderWheel,{passive:false});
  // A pointer can reach a code listing far beyond the first twelve before the
  // idle focusability scan does. Make that one scrollport keyboard-accessible
  // immediately, without synchronously measuring every other listing.
  doc.addEventListener('pointerdown',event=>{
+  folioHideSelectionBar();
   const pre=event.target?.closest?.('pre');
   if(!pre||pre.hasAttribute('tabindex'))return;
   const g=folioCodeScrollGeometry(pre);
@@ -876,9 +889,77 @@ function navigateBoundaryChapter(target,fraction){
  promise.then(clear,clear);
  return promise;
 }
-function changePage(step){if(!state.book)return;if(folioTurnContainerPreview(step))return;folioDrainIncrementalPageJob();if(folioPageIndexPending($('readerFrame').contentDocument))return;const p=state.paging;if(state.noteReturn&&((step<0&&p.page<=0)||(step>0&&p.page>=p.pages-1))){returnFromNote();return}
+function changePage(step){if(!state.book)return;folioHideSelectionBar();if(folioTurnContainerPreview(step))return;folioDrainIncrementalPageJob();if(folioPageIndexPending($('readerFrame').contentDocument))return;const p=state.paging;if(state.noteReturn&&((step<0&&p.page<=0)||(step>0&&p.page>=p.pages-1))){returnFromNote();return}
  if(step>0&&p.page>=p.pages-1){if(state.chapter<state.spine.length-1)void navigateBoundaryChapter(state.chapter+1,0);else notify('You have reached the end of the book');return}
  if(step<0&&p.page<=0){if(state.chapter>0)void navigateBoundaryChapter(state.chapter-1,1);return}
  folioSuspendNarrationFollow();folioNavigateVisiblePage(p.page+step);
 }
+// Floating selection bar: lets readers start Read Aloud from any selected
+// passage, look up a selected English word, or copy text without interfering
+// with single-click lookup or native links.
+let folioSelTimer=0,folioSelContext=null;
+function folioHideSelectionBar(){
+ clearTimeout(folioSelTimer);folioSelTimer=0;folioSelContext=null;
+ const bar=$('folioSelectionBar');if(!bar)return;
+ bar.hidden=true;bar.style.removeProperty('visibility');bar.style.removeProperty('left');bar.style.removeProperty('top');
+}
+function scheduleFolioSelectionBar(){
+ clearTimeout(folioSelTimer);
+ folioSelTimer=setTimeout(()=>{folioSelTimer=0;folioUpdateSelectionBar()},90);
+}
+function folioUpdateSelectionBar(){
+ const bar=$('folioSelectionBar');if(!bar)return;
+ if(!state.book||state.drawer||folioVirtualTrial||$('readerView').hidden||!$('folioWordCard').hidden){folioHideSelectionBar();return;}
+ const frame=$('readerFrame'),doc=frame?.contentDocument;
+ const sel=doc?.getSelection?.();
+ const text=sel&&!sel.isCollapsed&&sel.rangeCount?sel.toString().replace(/\s+/g,' ').trim():'';
+ if(!text){folioHideSelectionBar();return;}
+ const range=sel.getRangeAt(0);
+ const rects=[...range.getClientRects()].filter(r=>r.width>0&&r.height>0);
+ const rect=rects[0]||range.getBoundingClientRect();
+ if(!rect||(!rect.width&&!rect.height)){folioHideSelectionBar();return;}
+ const fRect=frame.getBoundingClientRect();
+ // Keep bar anchored only when the selection is visible inside the viewport.
+ if(rect.right<0||rect.left>fRect.width||rect.bottom<0||rect.top>fRect.height){folioHideSelectionBar();return;}
+ const container=range.startContainer;
+ const block=typeof clickedSpeechBlock==='function'?clickedSpeechBlock(container.nodeType===3?container.parentElement:container):null;
+ const singleWord=/^[A-Za-z][A-Za-z'\u2019-]{0,48}$/.test(text)?text.replace(/\u2019/g,"'"):'';
+ folioSelContext={text,singleWord,rect,block,node:container.nodeType===3?container:null,offset:container.nodeType===3?range.startOffset:0};
+ $('folioSelRead').hidden=!block;
+ $('folioSelDefine').hidden=!singleWord;
+ bar.style.visibility='hidden';bar.hidden=false;bar.style.left='0px';bar.style.top='0px';
+ const view=folioWordViewport(),edge=10,gap=10;
+ const bw=bar.offsetWidth,bh=bar.offsetHeight;
+ const anchorCenter=fRect.left+rect.left+rect.width/2;
+ const anchorTop=fRect.top+rect.top,anchorBottom=fRect.top+rect.bottom;
+ const x=clamp(anchorCenter-bw/2,view.left+edge,Math.max(view.left+edge,view.right-bw-edge));
+ const above=anchorTop-gap-bh;
+ const y=above>=view.top+edge?above:clamp(anchorBottom+gap,view.top+edge,Math.max(view.top+edge,view.bottom-bh-edge));
+ bar.style.left=x+'px';bar.style.top=y+'px';bar.style.visibility='';
+}
+$('folioSelRead')?.addEventListener('click',()=>{
+ const ctx=folioSelContext;if(!ctx?.block)return;
+ folioHideSelectionBar();
+ startSpeech(ctx.block,ctx.node?{node:ctx.node,offset:ctx.offset}:null);
+});
+$('folioSelDefine')?.addEventListener('click',()=>{
+ const ctx=folioSelContext;if(!ctx?.singleWord)return;
+ const doc=$('readerFrame').contentDocument;
+ folioHideSelectionBar();
+ try{doc?.getSelection?.()?.removeAllRanges?.();}catch{}
+ showWordLookup(ctx.singleWord,ctx.rect,$('readerFrame'),{sourceEl:ctx.block,sourceNode:ctx.node,sourceOffset:ctx.offset});
+});
+$('folioSelCopy')?.addEventListener('click',async()=>{
+ const text=folioSelContext?.text||'';
+ const doc=$('readerFrame').contentDocument;
+ folioHideSelectionBar();
+ if(!text)return;
+ try{await navigator.clipboard?.writeText?.(text);notify('Copied to clipboard');}
+ catch{try{doc?.execCommand?.('copy');notify('Copied to clipboard');}catch{notify('Use Ctrl+C to copy');}}
+ try{doc?.getSelection?.()?.removeAllRanges?.();}catch{}
+});
+document.addEventListener('pointerdown',event=>{
+ if(!$('folioSelectionBar')?.hidden&&!$('folioSelectionBar').contains(event.target)&&!$('readerFrame').contains(event.target))folioHideSelectionBar();
+});
+window.addEventListener('resize',folioHideSelectionBar,{passive:true});
 function updateStorageStats(){const sizes=state.library.reduce((n,r)=>n+(r.size||0),0),value=sizes>1024*1024?(sizes/1048576).toFixed(1)+' MB':(sizes/1024).toFixed(0)+' KB';$('storageStats').textContent=`${state.library.length} ${state.library.length===1?'book':'books'} · ${value} of EPUB files`}

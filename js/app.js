@@ -153,6 +153,7 @@ function bindEvents(){
  document.addEventListener('keydown',event=>{
  if(event.defaultPrevented||folioFilterComposing(event)||$('folioCollectionDialog').open)return;
  if(event.key==='Escape'){
+  if(!$('folioSelectionBar')?.hidden){event.preventDefault();folioHideSelectionBar();return}
   if($('ttsDock').classList.contains('tts-prefs-open')){event.preventDefault();folioSetTTSPrefsOpen(false);$('ttsPrefsToggle')?.focus({preventScroll:true});return}
   if(!$('folioProgressNavigator').hidden){event.preventDefault();folioCloseProgressNavigator(true);return}
   stopFolioHeldNavigation();cancelFolioWheelQueue();

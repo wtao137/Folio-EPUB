@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Folio, a fast offline-capable EPUB reader with Knuth–Plass typesetting and natural read aloud.">
-<meta name="folio-version" content="v97.2-folio-calm">
+<meta name="folio-version" content="v97.3-folio-wordwise">
 <title>Folio · EPUB Reader</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#f6f4ee">
@@ -524,13 +524,16 @@
    </div>
   </div>
   <div class="word-detail" id="wordDetail" aria-live="polite" aria-relevant="additions text">
+   <section id="wordBookNoteSection" class="word-book-note" aria-label="Book glossary note" hidden></section>
    <section id="wordEnglishSection" class="word-def-section" aria-label="English definitions"><p class="word-loading">Looking up…</p></section>
    <section id="wordChineseSection" tabindex="-1" class="word-def-section" aria-label="Chinese definitions"></section>
   </div>
   <div id="wordAudioInfo" class="word-audio-info" aria-live="polite"></div>
   <div class="word-links">
+   <button type="button" id="wordReadHere" class="word-read-here" title="Start read aloud from this passage" hidden><svg class="icon sm" aria-hidden="true"><use href="#i-play"/></svg> Read from here</button>
    <a id="wordVocabLink" href="https://www.vocabulary.com/dictionary/" target="_blank" rel="noopener noreferrer">Vocabulary.com ↗</a>
    <a id="wordICibaLink" href="https://3325.cn/" target="_blank" rel="noopener noreferrer">3325 词典 ↗</a>
+   <button type="button" id="wordBookNoteJump" class="enhanced-toggle" hidden>Glossary ↗</button>
    <button type="button" id="wordEnhancedToggle" class="enhanced-toggle" aria-expanded="false" aria-controls="wordEnhancedPanel">UAPI key</button>
   </div>
   <div id="wordEnhancedPanel" class="word-enhanced-panel" hidden>
@@ -540,6 +543,12 @@
    <div id="wordUapiStatus" class="enhanced-status" aria-live="polite"></div>
   </div>
  </aside>
+
+ <div id="folioSelectionBar" class="folio-selection-bar" role="toolbar" aria-label="Selection actions" hidden>
+  <button type="button" id="folioSelRead" class="folio-sel-btn folio-sel-primary"><svg class="icon sm" aria-hidden="true"><use href="#i-play"/></svg><span>Read from here</span></button>
+  <button type="button" id="folioSelDefine" class="folio-sel-btn" hidden><span>Look up</span></button>
+  <button type="button" id="folioSelCopy" class="folio-sel-btn"><span>Copy</span></button>
+ </div>
 
  <div id="folioShortcuts" class="folio-shortcuts-overlay" hidden>
   <section role="dialog" aria-modal="true" aria-labelledby="folioShortcutsTitle" class="folio-shortcuts-sheet">
@@ -553,6 +562,7 @@
     <div><dt>Book progress</dt><dd><kbd>G</kbd></dd></div>
     <div><dt>Focus mode</dt><dd><kbd>F</kbd></dd></div>
     <div><dt>Read aloud</dt><dd><kbd>T</kbd></dd></div>
+    <div><dt>Read aloud from paragraph</dt><dd><kbd>Alt</kbd>+Click</dd></div>
     <div><dt>Return to speech</dt><dd><kbd>R</kbd></dd></div>
     <div><dt>Contents / Settings</dt><dd><kbd>C</kbd><kbd>S</kbd></dd></div>
     <div><dt>Text size</dt><dd><kbd>−</kbd><kbd>+</kbd></dd></div>

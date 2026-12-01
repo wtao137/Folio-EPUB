@@ -181,7 +181,6 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
  ${BUNDLED_EN_FONT_RULES[s.enFont]||''}
  ${localChineseFace}
  :root{--folio-side:clamp(76px,5.5vw,112px);--folio-top:clamp(26px,4vh,48px);--folio-bottom:var(--folio-top);--folio-gap:clamp(32px,5vw,82px);--folio-max:${s.pageWidth}px;}
- html.folio-read-mode{--folio-bottom:clamp(14px,2vh,24px)}
  html{height:100%!important;width:100%!important;touch-action:pan-y!important;overflow:hidden!important;overscroll-behavior:none;scroll-behavior:auto!important;background:${bg}!important;color-scheme:${night?'dark':'light'};}
  /* Uniform scrollbar dimensions across Paper, Warm, and Night. */
  html{scrollbar-width:auto;scrollbar-color:${night?'#829e8d':warm?'#947657':'#648779'} ${night?'#252c29':warm?'#f0e4d2':'#fbfaf7'}}
@@ -227,7 +226,7 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
  body :is(p,li,blockquote)[style*="text-indent: -"],body :is(p,li,blockquote)[style*="text-indent:-"]{text-indent:0!important;}
  body :is(ol,ul)[style*="margin-left: -"],body :is(ol,ul)[style*="margin-left:-"]{margin-left:0!important;}
 
- body :is(h1,h2,h3,h4,h5,h6){text-indent:0!important;padding-inline:0!important;line-height:1.32!important;margin-block:1.25em .7em!important;font-weight:650!important;break-after:avoid;break-inside:avoid;}
+ body :is(h1,h2,h3,h4,h5,h6){text-indent:0!important;padding-inline:0!important;line-height:1.32!important;margin-block:1.25em .7em!important;font-weight:650!important;break-after:avoid;break-inside:avoid;${night?`color:${ink}!important;`:''}}
  body h1{font-size:1.65em!important}body h2{font-size:1.35em!important}body h3{font-size:1.18em!important}
  /* Prevent a short chapter heading from ending in a single orphan word. */
  body :where(h1,h2,h3){text-wrap:balance;}
@@ -257,7 +256,7 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
  body :is(p,li,dd,blockquote,figcaption)[data-folio-kp]>span.folio-kp-line{display:block!important;inline-size:100%!important;min-inline-size:0!important;max-inline-size:none!important;block-size:auto!important;min-block-size:0!important;max-block-size:none!important;white-space:nowrap!important;text-spacing-trim:space-all!important;
    overflow-wrap:normal!important;word-break:normal!important;text-align:start!important;text-align-last:start!important;line-break:strict!important;}
  body :is(p,li,dd,blockquote,figcaption)[data-folio-kp]>span.folio-kp-line .folio-kp-ideograph-glue{display:inline-block!important;vertical-align:baseline!important;height:0!important;min-width:0!important;max-width:none!important;line-height:0!important;overflow:hidden!important;pointer-events:none!important;font-size:0!important;}
- body :is(p,li,dd,blockquote,figcaption)[data-folio-kp]>.folio-kp-line :is(code,kbd,samp,math){word-spacing:normal!important;letter-spacing:normal!important;}
+ body :is(p,li,dd,blockquote,figcaption)[data-folio-kp]>.folio-kp-line :is(code,kbd,samp,math,ruby,a[data-folio-word-ref]){word-spacing:normal!important;letter-spacing:normal!important;}
  body :is(p,li,dd,blockquote,figcaption)[data-folio-kp] .folio-kp-punct-kern{display:inline-block!important;width:0!important;min-width:0!important;max-width:none!important;height:0!important;line-height:0!important;font-size:0!important;pointer-events:none!important;overflow:hidden!important;}\n body :is(p,li,dd,blockquote,figcaption)[data-folio-kp] .folio-kp-optical-end{white-space:inherit!important;}
  /* The solver adds a standalone hyphen advance in the final source run's
     font. Isolate the generated glyph from contextual shaping and line glue;
@@ -346,7 +345,7 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
  }
  /* Footnotes are references, not badges. Use superscript placement and one
     well-contrasted accent color, with optical spacing for adjacent scripts. */
- body a[data-folio-note-ref]{
+ body a[data-folio-note-ref]:not([data-folio-word-ref]){
    --folio-note-before:.095em; --folio-note-after:.035em;
    display:inline!important;position:relative!important;white-space:nowrap!important;
    color:${link}!important;cursor:pointer;text-decoration:none!important;
@@ -358,27 +357,47 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
    text-decoration-thickness:.055em!important;
    text-underline-offset:.16em!important;
  }
- body a.folio-note-cjk[data-folio-note-ref]{--folio-note-before:.18em;--folio-note-after:.06em}
- body a.folio-note-latin[data-folio-note-ref]{--folio-note-before:.09em;--folio-note-after:.03em}
+ body a.folio-note-cjk[data-folio-note-ref]:not([data-folio-word-ref]){--folio-note-before:.18em;--folio-note-after:.06em}
+ body a.folio-note-latin[data-folio-note-ref]:not([data-folio-word-ref]){--folio-note-before:.09em;--folio-note-after:.03em}
  /* For publishers placing a note link directly in a paragraph, raise the
     annotation without changing the baseline or height of the whole line. */
  /* Several Texinfo-derived EPUBs style a[href]>sup with negative margins,
     large transparent padding and an additional top offset. Reset the actual
     nested superscript, not merely its enclosing note anchor. */
- body a[data-folio-note-ref]>sup{position:static!important;top:auto!important;
+ body a[data-folio-note-ref]:not([data-folio-word-ref])>sup{position:static!important;top:auto!important;
     margin:0!important;padding:0!important;vertical-align:super!important;
     font-size:.76em!important;line-height:0!important;letter-spacing:0!important;
     transform:none!important;display:inline!important;white-space:nowrap!important;}
- body a[data-folio-note-ref]:not(sup a):not(sub a):not(:has(> sup)){font-size:.76em!important;top:-.37em!important}
- body a[data-folio-note-ref]::before{content:'\\2060';font-size:0!important}
- body a[data-folio-note-ref]:hover{
+ body a[data-folio-note-ref]:not([data-folio-word-ref]):not(sup a):not(sub a):not(:has(> sup)){font-size:.76em!important;top:-.37em!important}
+ body a[data-folio-note-ref]:not([data-folio-word-ref])::before{content:'\\2060';font-size:0!important}
+ body a[data-folio-note-ref]:not([data-folio-word-ref]):hover{
    background:transparent!important;text-decoration:underline!important;
    text-decoration-color:${link}!important;
+ }
+ /* Inline word-gloss / Word Wise links stay on the reading baseline and inherit
+    prose typography while remaining clearly interactive for hover & click lookup. */
+ body a[data-folio-word-ref]{
+   display:inline!important;position:static!important;top:auto!important;
+   vertical-align:baseline!important;
+   font-family:inherit!important;font-size:inherit!important;
+   font-weight:inherit!important;font-style:inherit!important;
+   line-height:inherit!important;color:inherit!important;
+   text-decoration:none!important;cursor:pointer!important;
+   margin:0!important;padding:0!important;background:transparent!important;
+   border:0!important;border-bottom:1px dotted color-mix(in srgb,${link} 52%,transparent)!important;
+ }
+ body a[data-folio-word-ref]:hover{
+   border-bottom-style:solid!important;
+   border-bottom-color:${link}!important;
  }
  body a[data-folio-note-ref]:focus-visible{
    background:transparent!important;text-decoration:underline!important;
    outline:1px solid ${link}!important;outline-offset:3px;
  }
+ /* Theme-aware ruby gloss contrast & vertical breathing room for Word Wise / furigana. */
+ body :is(p,li,dd,blockquote):has(ruby rt){line-height:max(${s.lineHeight},2.05)!important;}
+ body ruby{ruby-position:over;ruby-align:center;vertical-align:baseline!important;}
+ body ruby rt{color:${secondary}!important;line-height:1.15!important;user-select:none;-webkit-user-select:none;}
 
   /* Folio semantic typography: visual defaults, not publisher overrides.
      The :where() selectors deliberately have low specificity. EPUB rules
@@ -672,11 +691,33 @@ function isSemanticNote(el){return /(?:^|\s)(?:footnote|endnote)(?:\s|$)/i.test(
 function isNoteReference(a){
  if(!a||!a.hasAttribute('data-book-href'))return false;
  const role=a.getAttribute('role')||'',typ=folioEpubType(a),klass=String(a.className||'');
- if(/(?:^|\s)noteref(?:\s|$)/i.test(typ)||/\bdoc-noteref\b/i.test(role)||/\b(?:footnote|noteref|note-ref|endnote-ref)\b|(?:^|\s)footnote[_-]link(?:\s|$)/i.test(klass))return true;
+ if(/(?:^|\s)(?:noteref|glossref)(?:\s|$)/i.test(typ)||/\b(?:doc-noteref|doc-glossref)\b/i.test(role)||/\b(?:footnote|noteref|note-ref|endnote-ref|ww-ref|glossref)\b|(?:^|\s)footnote[_-]link(?:\s|$)/i.test(klass))return true;
  const href=a.getAttribute('data-book-href')||'';if(!href.includes('#'))return false;
  const hash=href.split('#').slice(1).join('#');
- if(/^(?:fn|footnote|foot|note|endnote|en)[-_:]?\d+/i.test(hash)||/(?:fn|footnote|endnote)/i.test(href))return true;
+ if(/^(?:fn|footnote|foot|note|endnote|en|ww|gloss)[-_:]?\d+/i.test(hash)||/(?:fn|footnote|endnote|glossary)/i.test(href))return true;
  return Boolean((a.closest('sup')||a.querySelector(':scope > sup'))&&/^(?:\[?\d{1,3}\]?|[*†‡])$/.test(a.textContent.trim()));
+}
+// Extract base readable text of an anchor, ignoring ruby glosses (<rt>/<rp>).
+function folioLinkBaseText(a){
+ if(!a)return '';
+ const doc=a.ownerDocument;
+ if(!a.querySelector('rt,rp,script,style'))return a.textContent.replace(/\s+/g,' ').trim();
+ const walker=doc.createTreeWalker(a,NodeFilter.SHOW_TEXT,{
+  acceptNode(n){return n.parentElement?.closest('rt,rp,script,style')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT;}
+ });
+ let out='',n;while((n=walker.nextNode()))out+=n.nodeValue||'';
+ return out.replace(/\s+/g,' ').trim();
+}
+// Distinguish inline word-gloss / Word Wise links (actual prose words) from
+// compact superscript footnote markers (1, [2], *, †).
+function isInlineWordReference(a){
+ if(!a||a.closest('sup,sub')||a.querySelector(':scope > sup,:scope > sub'))return false;
+ const base=folioLinkBaseText(a).replace(/\u2019/g,"'");
+ if(!/^[A-Za-z][A-Za-z'-]{1,48}$/.test(base))return false;
+ if(a.querySelector('ruby'))return true;
+ const role=a.getAttribute('role')||'',typ=folioEpubType(a),klass=String(a.className||'');
+ if(/(?:^|\s)glossref(?:\s|$)/i.test(typ)||/\bdoc-glossref\b/i.test(role)||/\b(?:ww-ref|glossref)\b/i.test(klass))return true;
+ return !/^(?:fn|n|note|ref|fig|eq|ch|sec|pp?)$/i.test(base);
 }
 // Inspect the last visible base character in reverse DOM order. Do not
 // concatenate a preceding section, inspect comments, or split surrogate pairs.
@@ -712,7 +753,15 @@ function initNoteReferences(doc,path){
   if(!isNoteReference(a))continue;
   const target=splitRef(path,a.getAttribute('data-book-href'));
   if(target.external||!target.hash||!zipFile(state.zip,target.path))continue;
-  a.setAttribute('data-folio-note-ref','');a.removeAttribute('aria-haspopup');
+  const wordRef=isInlineWordReference(a);
+  a.setAttribute('data-folio-note-ref',wordRef?'word':'note');a.removeAttribute('aria-haspopup');
+  if(wordRef){
+   a.setAttribute('data-folio-word-ref','');
+   a.classList.remove('folio-note-cjk','folio-note-latin');
+   a.removeAttribute('title');
+   continue;
+  }
+  a.removeAttribute('data-folio-word-ref');
   // Use the closest preceding visible character rather than the chapter's
   // declared language. Mixed Chinese/English paragraphs need local spacing.
   let el=a.closest('sup,sub')||a,prevText='';
@@ -925,6 +974,44 @@ async function folioLoadNoteMedia(context,anchor,book){
   }catch{fail();}
  };})(),()=>context.jobs.some(current),2);
 }
+async function folioResolveWordLinkNote(a){
+ if(!state.book||!a?.isConnected)return null;
+ const path=state.spine[state.chapter]?.path;
+ const ref=splitRef(path,a.getAttribute('data-book-href'));
+ if(ref.external||!ref.hash)return null;
+ const doc=await findNoteDocument(ref.path);
+ if(!doc)return null;
+ const target=doc.getElementById(ref.hash)||doc.getElementsByName(ref.hash)[0];
+ const note=findNoteBody(target);if(!note)return null;
+ const mediaContext={path:doc===$('readerFrame').contentDocument?ref.path:(zipFile(state.zip,ref.path)?.name||ref.path),zip:state.zip,loadToken:state.loadToken,jobs:[],keys:new Set(),bytes:0};
+ const content=buildNoteContent(note,mediaContext);
+ if(!content.textContent.trim()&&!content.querySelector('img,math'))return null;
+ return {content,ref,anchor:a};
+}
+function folioOpenWordLookupFromAnchor(a){
+ const base=folioLinkBaseText(a).replace(/\u2019/g,"'");
+ if(!/^[A-Za-z][A-Za-z'-]{0,63}$/.test(base))return false;
+ const rb=a.querySelector('rb')||a;
+ const rect=rb.getBoundingClientRect();
+ if(!rect||(!rect.width&&!rect.height))return false;
+ hideNotePopup();
+ const speechEl=typeof clickedSpeechBlock==='function'?clickedSpeechBlock(a):null;
+ const firstText=docFirstBaseTextNode(a);
+ showWordLookup(base,rect,$('readerFrame'),{
+  bookNoteAnchor:a,
+  sourceEl:speechEl,
+  sourceNode:firstText,
+  sourceOffset:0
+ });
+ return true;
+}
+function docFirstBaseTextNode(el){
+ const doc=el?.ownerDocument;if(!doc)return null;
+ const w=doc.createTreeWalker(el,NodeFilter.SHOW_TEXT,{
+  acceptNode(n){return n.parentElement?.closest('rt,rp,script,style')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT;}
+ });
+ return w.nextNode();
+}
 async function openNotePreview(a){
  if(!state.book||!a?.isConnected||a.ownerDocument!==$('readerFrame').contentDocument){
   if(notePreview.pending===a)cancelPendingNotePreview();return false;
@@ -941,11 +1028,19 @@ async function openNotePreview(a){
   const mediaContext={path:doc===$('readerFrame').contentDocument?ref.path:(zipFile(state.zip,ref.path)?.name||ref.path),zip:state.zip,loadToken:state.loadToken,jobs:[],keys:new Set(),bytes:0};
   const content=buildNoteContent(note,mediaContext);
   if(!content.textContent.trim()&&!content.querySelector('img,math'))return false;
-  if(!$('folioWordCard').hidden)hideWordCard();
-  const label=/endnote/i.test(folioEpubType(note))?'Endnote':'Footnote';
-  const marker=a.textContent.trim().replace(/[\[\]]/g,'').slice(0,15);
+  if(!$('folioWordCard').hidden)return false;
+  const wordRef=a.hasAttribute('data-folio-word-ref');
+  const label=wordRef?'Word note':(/endnote/i.test(folioEpubType(note))?'Endnote':'Footnote');
+  const marker=(wordRef?folioLinkBaseText(a):a.textContent.trim()).replace(/[\[\]]/g,'').slice(0,24);
   $('folioNoteLabel').textContent=label+(marker?' · '+marker:'');
   const host=$('folioNoteText');host.replaceChildren(...content.childNodes);
+  if(wordRef){
+   const bar=document.createElement('div');bar.className='folio-note-word-actions';
+   const btn=document.createElement('button');btn.type='button';btn.className='folio-note-word-btn';
+   btn.textContent='Pronunciation & full dictionary';
+   btn.addEventListener('click',()=>folioOpenWordLookupFromAnchor(a));
+   bar.append(btn);host.append(bar);
+  }
   const popup=$('folioNotePopup');popup.style.visibility='hidden';popup.hidden=false;popup.scrollTop=0;notePreview.link=a;
   if(!positionNotePopup(a)){notePreview.link=null;folioClearNotePopupContent();return false;}popup.style.visibility='';if(mediaContext.jobs.length)void folioLoadNoteMedia(mediaContext,a,book).catch(err=>console.warn('Cannot load note illustrations',err));return true;
  }catch(err){console.warn('Cannot preview EPUB note',err);return false}
@@ -955,11 +1050,15 @@ async function openNotePreview(a){
   if(notePreview.link&&notePreview.link!==a){notePreview.link=null;folioClearNotePopupContent();cancelNoteHoverClose();}
  }}
 }
-// Click always follows the EPUB link. Hover is the only way to preview a note.
+// Standard footnotes jump on click; inline word-gloss links open the unified
+// dictionary & pronunciation card (with the book's own gloss embedded).
 function handleNoteClick(event){
  const a=event.target.closest?.('a[data-folio-note-ref]');
  if(!a)return;
+ if(event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;
+ if(a.ownerDocument?.getSelection()?.toString().trim())return;
  event.preventDefault();event.stopImmediatePropagation();
+ if(a.hasAttribute('data-folio-word-ref')&&folioOpenWordLookupFromAnchor(a))return;
  const path=state.spine[state.chapter]?.path;
  const ref=splitRef(path,a.getAttribute('data-book-href'));
  hideNotePopup();
@@ -967,6 +1066,7 @@ function handleNoteClick(event){
 }
 function scheduleNotePreview(a,delay){
  cancelNoteHoverClose();
+ if(!$('folioWordCard').hidden)return;
  if(a===notePreview.link&&!$('folioNotePopup').hidden){cancelPendingNotePreview();return;}
  if(a===notePreview.pending)return;
  cancelPendingNotePreview();notePreview.pending=a;
@@ -974,7 +1074,7 @@ function scheduleNotePreview(a,delay){
 }
 function handleNotePointerOver(event){
  const a=event.target.closest?.('a[data-folio-note-ref]');
- if(!a||event.pointerType==='touch')return;
+ if(!a||event.pointerType==='touch'||!$('folioWordCard').hidden)return;
  scheduleNotePreview(a,75);
 }
 function handleNotePointerOut(event){
