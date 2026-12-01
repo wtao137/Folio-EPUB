@@ -233,7 +233,7 @@ function readerCSS(){const s=state.settings,tone=folioEffectiveTheme(),night=ton
  /* Browser line breaking remains the safe fallback for complex EPUB markup.
     The optional KP engine wraps *eligible* prose into optimized line boxes; it
     never runs inside ruby, math, illustrations, footnotes or fixed-layout books. */
- ${s.qualityWrap?`body :is(p,li,dd,blockquote,figcaption){text-wrap:pretty;line-break:strict;hyphens:auto;text-autospace:normal;}
+ ${s.qualityWrap?`body :is(p,li,dd,blockquote,figcaption){line-break:strict;hyphens:auto;text-autospace:normal;}
  body :is(p,li,dd,blockquote,figcaption):not(.poem):not(.verse):not(.code):not(.source-code):not(.math):not(.displaymath):not(.equation){text-align:var(--folio-pending-native-align,justify)!important;text-align-last:start!important;}
  body :is(p,li,dd,blockquote,figcaption)[data-folio-kp]{text-indent:0!important;text-align:start!important;text-wrap:wrap!important;hyphens:none!important;}
  /* Synthetic KP text boxes are not publisher emphasis. Match the font

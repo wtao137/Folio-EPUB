@@ -1,10 +1,10 @@
 // Folio app shell. Books live in IndexedDB and never enter Cache Storage.
-const VERSION='v97.5-folio-fluid';
+const VERSION='v97.6-folio-typeset';
 const PREFIX='folio-shell:'+encodeURIComponent(self.registration.scope)+':';
 const CACHE=PREFIX+VERSION;
 // Release-time SRI pins: an incomplete or mixed deployment cannot install.
 const INTEGRITY={
- "./index.html": "sha256-zTbjnv1KebnFDXvIFQI/LXtxMwx0uPJbJF7YbG8Jc74=",
+ "./index.html": "sha256-XS9wAvW6MBfePMLeGQE4HZzWSPOK2gpI/DwIIJGScZ8=",
  "./manifest.webmanifest": "sha256-7uFjGVWvj84mdWvboTh1syzXzFixkZ/8xo4gBEADeGw=",
  "./css/tokens.css": "sha256-nsxsN5tDkzabi76/K+k5NiseF8RqQVttgWG+qF+y1l8=",
  "./css/base.css": "sha256-rCWzbpXM+3PZfIAAZySeXQgb1D8PmA2CBetUkQTs3UM=",
@@ -18,7 +18,7 @@ const INTEGRITY={
  "./js/pagination.js": "sha256-qsU8FRbLl16O4F4ZF9waRohi7DzU58z8K8g2xx9tNXI=",
  "./js/toc-bookmarks.js": "sha256-AQyY0Icw42iEtV1/AlqeueC39WvByI/uQ8MxrA+R3Qs=",
  "./js/epub.js": "sha256-oODxGfiW5DAemrmCbgSHi4ILtVNJ2xQ0rQNYQTUuUHs=",
- "./js/typography.js": "sha256-9SKDPNiLOjD6GbK2Zs66yIHkh6mNFF8+dfwcZakOw/Y=",
+ "./js/typography.js": "sha256-HCMqXDL1yqfReWm156tJZ97Ntjpr5z9Dov0KZLsQgTs=",
  "./js/reader.js": "sha256-Zaq/s3ujP5jSQKZW2IX5GMiXEbGbm1v2jNzOMpFo7VY=",
  "./js/tts.js": "sha256-GWNApQzCfjlBG2L/CXS9x9cAqG/7Ns7hz7MOR3L5ZOA=",
  "./js/backup.js": "sha256-/5VvRYb501ZHMAg+q0f4PTetPegk5+dwsuAn3quHcxo=",
@@ -29,7 +29,7 @@ const INTEGRITY={
  "./js/app.js": "sha256-7hSZ6WZAy7bunuYGUAeIvE3oNmoMkfYv1Sf12ZYAQ5M=",
  "./engine/folio-hyphenation.js": "sha256-1TtUV/JSxq2gBZrSKodl0HiTBsCFk6e5DRI4dh8r8n8=",
  "./engine/folio-math-spacing.js": "sha256-A4hloUtFIpxsg+7i93hWe5uEfNFoyO47ADbjcT0rFZk=",
- "./engine/folio-knuth-plass.js": "sha256-2X4yJTPxiMyzGM0KRybogUjJZ1AGEGwsrlDgZkQUZxc=",
+ "./engine/folio-knuth-plass.js": "sha256-C47rAzqxaiJbiemco3XKGjWn22oDnohBfaF9ZjgUmfA=",
  "./assets/jszip.min.js": "sha256-rMfkFFWoB2W1/Zx+4bgHim0WC7vKRVrq6FTeZclH1Z4=",
  "./assets/font-libertinus.css": "sha256-fR20Hsp3VBPPBrOK+0WYtX5UrtNR+qvmFSjZKp0Tl/8=",
  "./assets/font-ebgaramond.css": "sha256-tEB2KEqB43BMN/O16bJOvrXehaG6TZ5xE8CJwn9ImKQ=",

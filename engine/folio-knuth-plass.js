@@ -1576,9 +1576,10 @@
   }
   let ctx=measureContexts.get(doc);
   if(!ctx){
-   // OffscreenCanvas does not insert even a detached element into the DOM.
-   if(typeof OffscreenCanvas!=='undefined')try{ctx=new OffscreenCanvas(1,1).getContext('2d')}catch{}
-   if(!ctx)ctx=doc.createElement('canvas').getContext('2d');
+   // Bind the detached canvas to the chapter iframe's own document so
+   // measureText() resolves doc.fonts (bundled Libertinus Serif, EB Garamond,
+   // and embedded EPUB @font-face rules) rather than the parent window's fonts.
+   ctx=doc.createElement('canvas').getContext('2d');
    if(ctx)measureContexts.set(doc,ctx);
   }
   if(!ctx)return null;
@@ -2233,7 +2234,7 @@
    p.removeAttribute('data-folio-kp');
    p.style.removeProperty('--folio-kp-indent');
   }
-  discardRefinement(state);state.entries.clear();state.deferredPending=[];state.key='';state.invalid=true;if(state.stats){state.stats.progressiveReady=false;state.stats.readingWindowPending=false;}
+  discardRefinement(state);state.entries.clear();state.deferredPending=[];state.key='';state.invalid=true;if(state.stats){state.stats.enabled=false;state.stats.processed=0;state.stats.lines=0;state.stats.progressiveRemaining=0;state.stats.progressiveReady=false;state.stats.readingWindowPending=false;}
   return memory?restoreAnchor(memory)||anchor:anchor;
  }
  // The measurement window owns the discarded nodes and its immutable source
