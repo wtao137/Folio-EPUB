@@ -1,16 +1,16 @@
 // Folio app shell. Books live in IndexedDB and never enter Cache Storage.
-const VERSION='v97.6-folio-typeset';
+const VERSION='v97.7-folio-focus-tts';
 const PREFIX='folio-shell:'+encodeURIComponent(self.registration.scope)+':';
 const CACHE=PREFIX+VERSION;
 // Release-time SRI pins: an incomplete or mixed deployment cannot install.
 const INTEGRITY={
- "./index.html": "sha256-XS9wAvW6MBfePMLeGQE4HZzWSPOK2gpI/DwIIJGScZ8=",
+ "./index.html": "sha256-1zjGte0aULReAobAJWkRrCzW/yfuevYfOl8XEqu86+g=",
  "./manifest.webmanifest": "sha256-7uFjGVWvj84mdWvboTh1syzXzFixkZ/8xo4gBEADeGw=",
  "./css/tokens.css": "sha256-nsxsN5tDkzabi76/K+k5NiseF8RqQVttgWG+qF+y1l8=",
  "./css/base.css": "sha256-rCWzbpXM+3PZfIAAZySeXQgb1D8PmA2CBetUkQTs3UM=",
  "./css/library.css": "sha256-RTrvNLiWhgNOD1IuhdUTBY4Ht3gzqwbaxj61lsK/Cb0=",
- "./css/reader.css": "sha256-bxmxkoAGbZV+hjfPAOggD88xrV3V+i8iKOaTBiMd/LA=",
- "./css/overlays.css": "sha256-HL2G91GDJJTz6w0DxwagwPDhHcCbkPUIvXKD9wgv1sI=",
+ "./css/reader.css": "sha256-clHL9u/ZYC/TSXw/0VfD6b4OgBbUdFab/Ku2y5n5Pv8=",
+ "./css/overlays.css": "sha256-X0H8a4TRFMtQo4UTKyTCAO3itdXsBnnhpL8Acb5vGlc=",
  "./js/bounded-engine.js": "sha256-nVVTCj3zXEAGwckds20KCabYp+4kXHG3/vA1Vypibc8=",
  "./js/core.js": "sha256-RTN3bEd7YfMDmXfbtLU80/qNweukHnRZ8cC2AWReI6A=",
  "./js/settings.js": "sha256-qKNaxm4OvXzO0SOMR/mZpW7dwlAEgKKZxSUWwpCOiJI=",
@@ -20,13 +20,13 @@ const INTEGRITY={
  "./js/epub.js": "sha256-oODxGfiW5DAemrmCbgSHi4ILtVNJ2xQ0rQNYQTUuUHs=",
  "./js/typography.js": "sha256-HCMqXDL1yqfReWm156tJZ97Ntjpr5z9Dov0KZLsQgTs=",
  "./js/reader.js": "sha256-Zaq/s3ujP5jSQKZW2IX5GMiXEbGbm1v2jNzOMpFo7VY=",
- "./js/tts.js": "sha256-GWNApQzCfjlBG2L/CXS9x9cAqG/7Ns7hz7MOR3L5ZOA=",
+ "./js/tts.js": "sha256-IcJCno8jdFkMbshpOTIzoevauDtluRv0WEeUdKjlfCQ=",
  "./js/backup.js": "sha256-/5VvRYb501ZHMAg+q0f4PTetPegk5+dwsuAn3quHcxo=",
  "./js/lookup.js": "sha256-EJl09+Emg/g8qWfma/3sUgSQ5h/76hdRpzVrmWxyz5s=",
  "./js/search.js": "sha256-3kAmRp61t6lPNHQAMKb/z/hoWQ1JFAmTm0JJigLvW9A=",
  "./js/search-worker.js": "sha256-BPHIqsOtNb9gYlKniTaSLTw5SRzNpHbiHTqrI2Vy8SI=",
  "./js/bounded-trial.js": "sha256-7WWD/ErbLSGmkpl+StkEaHBT48H7Pt5gAID7fgssejg=",
- "./js/app.js": "sha256-7hSZ6WZAy7bunuYGUAeIvE3oNmoMkfYv1Sf12ZYAQ5M=",
+ "./js/app.js": "sha256-gXD/lsdSCc+NFAFnazw9/UtF8jyshhbpziBeBKD/Dwc=",
  "./engine/folio-hyphenation.js": "sha256-1TtUV/JSxq2gBZrSKodl0HiTBsCFk6e5DRI4dh8r8n8=",
  "./engine/folio-math-spacing.js": "sha256-A4hloUtFIpxsg+7i93hWe5uEfNFoyO47ADbjcT0rFZk=",
  "./engine/folio-knuth-plass.js": "sha256-C47rAzqxaiJbiemco3XKGjWn22oDnohBfaF9ZjgUmfA=",

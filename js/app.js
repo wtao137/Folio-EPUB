@@ -118,9 +118,11 @@ function bindEvents(){
  // Focus / Zen reading mode
  const folioSetFocusMode=on=>{
   if(!state.book)on=false;
+  const changed=$('app').classList.contains('folio-focus-mode')!==!!on;
   $('app').classList.toggle('folio-focus-mode',on);
   $('topFocus')?.setAttribute('aria-pressed',String(on));
   $('topFocus')?.classList.toggle('on',on);
+  if(changed)folioDiscardSuspendedReader?.();
  };
  $('topFocus')?.addEventListener('click',()=>folioSetFocusMode(!$('app').classList.contains('folio-focus-mode')));
  $('folioFocusExit')?.addEventListener('click',()=>folioSetFocusMode(false));

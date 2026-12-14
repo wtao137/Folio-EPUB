@@ -41,8 +41,9 @@ function folioSpeechScriptCounts(text){
  return {han,latin};
 }
 // UTF-16 offsets are used by both speech synthesis and the DOM text map.
-// A soft split must not separate an ordinary Latin word, including its
-// internal apostrophes, hyphens, digits and combining marks.
+// A soft split must not separate an ordinary Latin word or a Chinese word.
+const FOLIO_CJK_SPEECH_CHAR=/[\p{Script=Han}\u3000-\u303f\uff01-\uff60\u3040-\u30ff\uac00-\ud7af，。、；：！？“”‘’（）《》【】「」『』—…·]/u;
+let folioSpeechZhWordSegmenter=null;
 function folioSpeechSafeCut(text,start,end){
  if(end>=text.length||end<=start)return end;
  const word=/[\p{Script=Latin}\p{Nd}\p{M}'’ʼ-]/u;
@@ -52,6 +53,17 @@ function folioSpeechSafeCut(text,start,end){
   const candidate=end-tail[0].length;
   // Long unbroken strings still need to make progress; never emit an empty chunk.
   if(candidate>start&&candidate-start>=Math.min(32,Math.floor((end-start)/2)))end=candidate;
+ }else if(/\p{Script=Han}/u.test(text[end-1]||'')&&/\p{Script=Han}/u.test(text[end]||'')&&typeof Intl?.Segmenter==='function'){
+  // Avoid splitting a multi-character Chinese word (e.g. 影响, 疏远, 伤害) at a soft chunk limit.
+  try{
+   folioSpeechZhWordSegmenter??=new Intl.Segmenter('zh',{granularity:'word'});
+   const winStart=Math.max(start,end-24),winEnd=Math.min(text.length,end+12);
+   const seg=folioSpeechZhWordSegmenter.segment(text.slice(winStart,winEnd)).containing(end-winStart);
+   if(seg&&seg.index<end-winStart){
+    const candidate=winStart+seg.index;
+    if(candidate>start&&candidate-start>=Math.min(24,Math.floor((end-start)/2)))end=candidate;
+   }
+  }catch{}
  }
  // Extend rather than split a surrogate pair or a combining sequence.
  if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1])&&/[\uDC00-\uDFFF]/.test(text[end]))end++;
@@ -76,14 +88,22 @@ function folioSpeechChunks(text,limit=230,languageRuns=[]){
  if(/[^\x20-\x7e\u3400-\u9fff]/u.test(text)&&typeof Intl.Segmenter==='function'){
   try{glyphs=new Intl.Segmenter(undefined,{granularity:'grapheme'}).segment(text)}catch{}
  }
- // No legal language cut exists in a string of 30 code units or less.
- // Collect only eligible endpoints; sorting the original runs is redundant.
+ // Only cut at genuine language transitions (never between adjacent text nodes
+ // of the same language created by Knuth-Plass lines or inline formatting).
  let cuts=null;
- if(text.length>30){
+ if(text.length>30&&languageRuns.length>1){
+  const merged=[];
   for(const r of languageRuns){
-   if(r.end-r.start<12)continue;
-   if(r.start>=18&&r.start<text.length-12)(cuts??=new Set()).add(r.start);
-   if(r.end>=18&&r.end<text.length-12)(cuts??=new Set()).add(r.end);
+   const prev=merged[merged.length-1];
+   if(prev&&prev.lang===r.lang&&r.start-prev.end<=2)prev.end=Math.max(prev.end,r.end);
+   else merged.push({start:r.start,end:r.end,lang:r.lang});
+  }
+  if(merged.length>1){
+   for(const r of merged){
+    if(r.end-r.start<12)continue;
+    if(r.start>=18&&r.start<text.length-12)(cuts??=new Set()).add(r.start);
+    if(r.end>=18&&r.end<text.length-12)(cuts??=new Set()).add(r.end);
+   }
   }
  }
  const boundaries=cuts?[...cuts].sort((a,b)=>a-b):[];
@@ -208,43 +228,54 @@ function speechTextMap(el,languageCache=new WeakMap()){
    return NodeFilter.FILTER_ACCEPT;
   }
  });
- let normalized='',previousSpace=false,lastReal=null;
- const space=(node,offset)=>{
-  if(!normalized||previousSpace)return;
-  normalized+=' ';positions.append(node||lastReal?.node,offset??lastReal?.offset??0);previousSpace=true;
+ let normalized='',pendingSpace=null,lastReal=null;
+ const queueSpace=(node,offset,forced=false)=>{
+  if(!normalized)return;
+  if(!pendingSpace)pendingSpace={node:node||lastReal?.node,offset:offset??lastReal?.offset??0,forced};
+  else if(forced)pendingSpace.forced=true;
+ };
+ const flushSpace=nextChar=>{
+  if(!pendingSpace)return;
+  const p=pendingSpace;pendingSpace=null;
+  const prevChar=normalized?normalized[normalized.length-1]:'';
+  // Collapse source line wraps and stray spaces between adjacent CJK characters
+  // so Chinese TTS never inserts artificial pauses (e.g. 疏远和\n伤害 -> 疏远和伤害).
+  if(!p.forced&&FOLIO_CJK_SPEECH_CHAR.test(prevChar)&&FOLIO_CJK_SPEECH_CHAR.test(nextChar||''))return;
+  normalized+=' ';positions.append(p.node,p.offset);
  };
  for(let node;node=walker.nextNode();){
   if(node.nodeType===Node.ELEMENT_NODE){
-   if(node.localName?.toLowerCase()==='br')space();
+   if(node.localName?.toLowerCase()==='br')queueSpace(null,null,true);
    continue;
   }
   const text=node.nodeValue||'';
   const rawLang=folioSpeechInheritedLanguage(node.parentElement,languageCache);
   const lang=/^(?:zh|cmn|yue)(?:-|$)/i.test(rawLang)?'zh':/^en(?:-|$)/i.test(rawLang)?'en':'';
   const begin=normalized.length;
-  // Copy uninterrupted UTF-16 spans in bulk. Ordinary internal ASCII spaces
-  // already have the exact normalized value and source offset; only collapse
-  // whitespace at node boundaries, repeated spaces or non-ASCII whitespace.
   const append=(from,to)=>{
    if(to<=from)return;
+   flushSpace(text[from]);
    normalized+=text.slice(from,to);positions.append(node,from,to-from);
-   previousSpace=false;lastReal={node,offset:to-1};
+   lastReal={node,offset:to-1};
   };
-  // Common prose has no boundary whitespace, repeated spaces or non-ASCII
-  // whitespace. Copy it in one run without allocating a match per word.
-  if(!/(?:^\s|\s$|[^\S ]| {2,})/u.test(text))append(0,text.length);
-  else{
+  // Fast path only when no boundary/non-ASCII/repeated whitespace and no CJK-space-CJK pair.
+  if(!/(?:^\s|\s$|[^\S ]| {2,})/u.test(text)&&!(text.includes(' ')&&FOLIO_CJK_SPEECH_CHAR.test(text))){
+   append(0,text.length);
+  }else{
    let cursor=0;
    for(const match of text.matchAll(/\s+/gu)){
     const at=match.index,end=at+match[0].length;
-    if(match[0]===' '&&at>cursor&&end<text.length)continue;
-    append(cursor,at);space(node,at);cursor=end;
+    if(match[0]===' '&&at>cursor&&end<text.length&&!(FOLIO_CJK_SPEECH_CHAR.test(text[at-1])&&FOLIO_CJK_SPEECH_CHAR.test(text[end])))continue;
+    append(cursor,at);queueSpace(node,at,false);cursor=end;
    }
    append(cursor,text.length);
   }
-  if(lang&&normalized.length>begin)languageRuns.push({start:begin,end:normalized.length,lang});
+  if(lang&&normalized.length>begin){
+   const prevRun=languageRuns[languageRuns.length-1];
+   if(prevRun&&prevRun.lang===lang&&begin-prevRun.end<=2)prevRun.end=normalized.length;
+   else languageRuns.push({start:begin,end:normalized.length,lang});
+  }
  }
- if(normalized.endsWith(' ')){normalized=normalized.slice(0,-1);positions.pop()}
  return {normalized,...positions.finish(),languageRuns};
 }
 function chunkStartRange(doc,map,start,end,scratch=null){
@@ -1038,7 +1069,7 @@ function startSpeech(origin=null,point=null){
  const fraction=pageFraction();
  const prevHeight=$('readingShell')?.clientHeight||0;
  state.tts.mode='playing';state.tts.chapterTransitioning=true;
- showDock();updateTTSUI('Preparing narration…');
+ showDock(true);updateTTSUI('Preparing narration…');
  const heightChanged=($('readingShell')?.clientHeight||0)!==prevHeight;
  // Only re-paginate if showing the bar actually changed the reading viewport height.
  // Guard both identities; Stop, a second Play, or navigation may intervene.
@@ -1073,7 +1104,7 @@ function folioSetTTSPrefsOpen(open){
  btn?.classList.toggle('on',next);
 }
 function toggleSpeech(){if(state.tts.mode==='playing')pauseSpeech();else if(state.tts.mode==='paused')resumeSpeech();else startSpeech()}
-function showDock(){flushFolioAnchor();folioSetTTSPrefsOpen(false);$('ttsDock').hidden=false;setReadMode(true);updateTTSUI()}
+function showDock(deferLayout=false){flushFolioAnchor();const prevHeight=$('readingShell')?.clientHeight||0;folioSetTTSPrefsOpen(false);$('ttsDock').hidden=false;setReadMode(true);updateTTSUI();if(!deferLayout&&($('readingShell')?.clientHeight||0)!==prevHeight)schedulePagination(pageFraction(),state.renderToken,0)}
 // Explicit Stop/Close cancels only a chapter request owned by this narration.
 // Restage the visible location so media and font callbacks remain valid.
 function folioCancelNarrationChapter(){
